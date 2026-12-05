@@ -1,4 +1,5 @@
 import { Cloud, CloudOff, FolderOpen, Loader2, LogOut } from "lucide-react";
+import { PWAInstallButton } from "./PWAInstallButton";
 
 interface CloudSyncBarProps {
   userDisplayName: string | null;
@@ -94,9 +95,15 @@ export function CloudSyncBar({
             <span className="font-mono text-[#9A9286] tabular-nums">
               {syncedTrackCount} recipes · {playlistCount} playlists
             </span>
+            <span aria-hidden="true" className="text-[#9A9286]/50">
+              ·
+            </span>
+            <span className="text-[#F0AE52]">Private Mode</span>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <PWAInstallButton />
+
             {!hasDriveToken && (
               <button
                 type="button"
@@ -119,7 +126,7 @@ export function CloudSyncBar({
               className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#F3EFE8]/[0.1] bg-[#23211E] px-3 text-xs font-medium text-[#9A9286] transition-colors hover:text-[#F3EFE8] whitespace-nowrap cursor-pointer"
             >
               <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Sign Out</span>
+              <span>Lock Studio</span>
             </button>
           </div>
         </>

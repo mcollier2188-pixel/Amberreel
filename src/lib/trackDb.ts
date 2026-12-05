@@ -1,14 +1,47 @@
 import { DEFAULT_MASTERING_FX } from "../data/studioPresets";
-import type { MixerSettings, PomodoroDurations, StreamItem, StudioTrack, StudyPlaylist } from "../types/studio";
+import type {
+  CustomWallpaperRecord,
+  FocusStreakStats,
+  FocusTask,
+  MixerSettings,
+  PomodoroDurations,
+  StreamItem,
+  StudioTrack,
+  StudyPlaylist,
+  VisualizerMode,
+} from "../types/studio";
 
 const DB_NAME = "amberreel-studio-db";
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 const TRACKS_STORE = "tracks";
 const PLAYLISTS_STORE = "playlists";
 const STREAM_ITEMS_STORE = "streamItems";
+const FOCUS_TASKS_STORE = "focusTasks";
+const WALLPAPERS_STORE = "wallpapers";
 
 const POMODORO_PREFS_KEY = "amberreel:pomodoro-durations";
 const MIXER_PREFS_KEY = "amberreel:mixer-defaults";
+const STREAK_STATS_KEY = "amberreel:focus-streaks";
+const VISUALIZER_MODE_KEY = "amberreel:visualizer-mode";
+const WALLPAPER_ID_KEY = "amberreel:selected-wallpaper";
+
+export function getLocalDateStamp(date = new Date()): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+export function getDefaultStreakStats(): FocusStreakStats {
+  return {
+    currentStreakDays: 0,
+    longestStreakDays: 0,
+    lastFocusDate: "",
+    todayFocusDate: getLocalDateStamp(),
+    todayFocusMinutes: 0,
+    totalFocusMinutes: 0,
+  };
+}
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -30,6 +63,14 @@ function openDatabase(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STREAM_ITEMS_STORE)) {
         const store = db.createObjectStore(STREAM_ITEMS_STORE, { keyPath: "id" });
         store.createIndex("updatedAt", "updatedAt", { unique: false });
+      }
+      if (!db.objectStoreNames.contains(FOCUS_TASKS_STORE)) {
+        const store = db.createObjectStore(FOCUS_TASKS_STORE, { keyPath: "id" });
+        store.createIndex("updatedAt", "updatedAt", { unique: false });
+      }
+      if (!db.objectStoreNames.contains(WALLPAPERS_STORE)) {
+        const store = db.createObjectStore(WALLPAPERS_STORE, { keyPath: "id" });
+        store.createIndex("createdAt", "createdAt", { unique: false });
       }
     };
     request.onsuccess = () => resolve(request.result);
@@ -151,6 +192,72 @@ export async function deleteStreamItem(id: string): Promise<void> {
   });
 }
 
+export async function getAllFocusTasks(): Promise<FocusTask[]> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(FOCUS_TASKS_STORE, "readonly");
+    const request = tx.objectStore(FOCUS_TASKS_STORE).getAll();
+    request.onsuccess = () => {
+      const items = (request.result as FocusTask[]).sort((a, b) => b.createdAt - a.createdAt);
+      resolve(items);
+    };
+    request.onerror = () => reject(request.error ?? new Error("Failed to load focus tasks."));
+  });
+}
+
+export async function saveFocusTask(task: FocusTask): Promise<void> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(FOCUS_TASKS_STORE, "readwrite");
+    tx.objectStore(FOCUS_TASKS_STORE).put(task);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error("Failed to save focus task."));
+  });
+}
+
+export async function deleteFocusTask(id: string): Promise<void> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(FOCUS_TASKS_STORE, "readwrite");
+    tx.objectStore(FOCUS_TASKS_STORE).delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error("Failed to delete focus task."));
+  });
+}
+
+export async function getAllCustomWallpapers(): Promise<CustomWallpaperRecord[]> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(WALLPAPERS_STORE, "readonly");
+    const request = tx.objectStore(WALLPAPERS_STORE).getAll();
+    request.onsuccess = () => {
+      const items = (request.result as CustomWallpaperRecord[]).sort((a, b) => b.createdAt - a.createdAt);
+      resolve(items);
+    };
+    request.onerror = () => reject(request.error ?? new Error("Failed to load custom wallpapers."));
+  });
+}
+
+export async function saveCustomWallpaper(record: CustomWallpaperRecord): Promise<void> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(WALLPAPERS_STORE, "readwrite");
+    tx.objectStore(WALLPAPERS_STORE).put(record);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error("Failed to save custom wallpaper."));
+  });
+}
+
+export async function deleteCustomWallpaper(id: string): Promise<void> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(WALLPAPERS_STORE, "readwrite");
+    tx.objectStore(WALLPAPERS_STORE).delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error("Failed to delete custom wallpaper."));
+  });
+}
+
 export function loadPomodoroDurations(): PomodoroDurations {
   try {
     const raw = localStorage.getItem(POMODORO_PREFS_KEY);
@@ -188,5 +295,67 @@ export function saveMixerDefaults(settings: MixerSettings): void {
     localStorage.setItem(MIXER_PREFS_KEY, JSON.stringify(settings));
   } catch {
     // Ignore storage quota errors
+  }
+}
+
+export function loadFocusStreakStats(): FocusStreakStats {
+  const today = getLocalDateStamp();
+  try {
+    const raw = localStorage.getItem(STREAK_STATS_KEY);
+    if (!raw) return getDefaultStreakStats();
+    const parsed = JSON.parse(raw) as Partial<FocusStreakStats>;
+    const sameDay = parsed.todayFocusDate === today;
+    return {
+      currentStreakDays: Math.max(0, Math.round(Number(parsed.currentStreakDays) || 0)),
+      longestStreakDays: Math.max(0, Math.round(Number(parsed.longestStreakDays) || 0)),
+      lastFocusDate: typeof parsed.lastFocusDate === "string" ? parsed.lastFocusDate : "",
+      todayFocusDate: today,
+      todayFocusMinutes: sameDay ? Math.max(0, Math.round(Number(parsed.todayFocusMinutes) || 0)) : 0,
+      totalFocusMinutes: Math.max(0, Math.round(Number(parsed.totalFocusMinutes) || 0)),
+    };
+  } catch {
+    return getDefaultStreakStats();
+  }
+}
+
+export function saveFocusStreakStats(stats: FocusStreakStats): void {
+  try {
+    localStorage.setItem(STREAK_STATS_KEY, JSON.stringify(stats));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadVisualizerMode(): VisualizerMode {
+  try {
+    const raw = localStorage.getItem(VISUALIZER_MODE_KEY);
+    if (raw === "bars" || raw === "scope" || raw === "halo" || raw === "off") return raw;
+    return "bars";
+  } catch {
+    return "bars";
+  }
+}
+
+export function saveVisualizerMode(mode: VisualizerMode): void {
+  try {
+    localStorage.setItem(VISUALIZER_MODE_KEY, mode);
+  } catch {
+    // Ignore
+  }
+}
+
+export function loadSelectedWallpaperId(): string {
+  try {
+    return localStorage.getItem(WALLPAPER_ID_KEY) || "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+export function saveSelectedWallpaperId(id: string): void {
+  try {
+    localStorage.setItem(WALLPAPER_ID_KEY, id);
+  } catch {
+    // Ignore
   }
 }

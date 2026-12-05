@@ -17,11 +17,13 @@ import {
   Scissors,
   SkipBack,
   Sliders,
+  Sparkles,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
 import { EQ_PRESETS, REVERB_SPACES } from "../data/studioPresets";
-import type { MasteringFxState, MixerSettings, StudioTrack } from "../types/studio";
+import type { ABLoopState, MasteringFxState, MixerSettings, StudioTrack } from "../types/studio";
 import { formatPreciseTimecode, formatTimecode } from "../lib/api";
 import { AnalogVuMeters } from "./AnalogVuMeters";
 import { WaveformVisualizer } from "./WaveformVisualizer";
@@ -43,9 +45,15 @@ interface TapeDeckProps {
   currentTime: number;
   duration: number;
   mixer: MixerSettings;
+  slowedReverbActive: boolean;
+  abLoop: ABLoopState;
   onTogglePlay: () => void;
   onRestart: () => void;
   onSeek: (fraction: number) => void;
+  onToggleSlowedReverb: () => void;
+  onSetLoopPointA: () => void;
+  onSetLoopPointB: () => void;
+  onClearABLoop: () => void;
   onSelectTake: (trackId: string) => void;
   onToggleFavorite: (id: string) => void;
   onRenameTrack: (id: string, title: string) => void;
@@ -93,9 +101,15 @@ export function TapeDeck({
   currentTime,
   duration,
   mixer,
+  slowedReverbActive,
+  abLoop,
   onTogglePlay,
   onRestart,
   onSeek,
+  onToggleSlowedReverb,
+  onSetLoopPointA,
+  onSetLoopPointB,
+  onClearABLoop,
   onSelectTake,
   onToggleFavorite,
   onRenameTrack,
@@ -117,9 +131,14 @@ export function TapeDeck({
     : effectiveDuration;
   const loopCrossfade = track?.loopCrossfadeSec ?? 0.35;
 
+  const hasABRegion = abLoop.pointA !== null && abLoop.pointB !== null && abLoop.pointB > abLoop.pointA + 0.3;
   const progress = effectiveDuration > 0 ? Math.min(1, currentTime / effectiveDuration) : 0;
-  const trimStartFrac = effectiveDuration > 0 ? trimStart / effectiveDuration : 0;
-  const trimEndFrac = effectiveDuration > 0 ? trimEnd / effectiveDuration : 1;
+  const trimStartFrac =
+    effectiveDuration > 0
+      ? (hasABRegion ? abLoop.pointA! : abLoop.pointA !== null ? abLoop.pointA : trimStart) / effectiveDuration
+      : 0;
+  const trimEndFrac =
+    effectiveDuration > 0 ? (hasABRegion ? abLoop.pointB! : trimEnd) / effectiveDuration : 1;
 
   const artworkSrc = track?.coverArtDataUrl || track?.sceneThumbnailUrl || null;
   const hasPlayableAudio = Boolean(track?.audioBlob);
@@ -376,7 +395,9 @@ export function TapeDeck({
 
             <span className="text-[#9A9286]">
               {hasPlayableAudio
-                ? `Loop ${formatPreciseTimecode(trimStart)} – ${formatPreciseTimecode(trimEnd)}`
+                ? hasABRegion
+                  ? `A-B Loop ${formatPreciseTimecode(abLoop.pointA!)} – ${formatPreciseTimecode(abLoop.pointB!)}`
+                  : `Loop ${formatPreciseTimecode(trimStart)} – ${formatPreciseTimecode(trimEnd)}`
                 : isFoleyPlaying
                   ? "Ambient foley active"
                   : "Tape deck idle"}
@@ -480,6 +501,69 @@ export function TapeDeck({
           >
             {mixer.preservePitch ? "Preserve Pitch" : "Tape Pitch Shift"}
           </button>
+        </div>
+      </div>
+
+      {/* One-Tap Slowed + Reverb & A-B Loop Repeat Strip */}
+      <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-[#F3EFE8]/[0.07] bg-[#121110] px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            aria-pressed={slowedReverbActive}
+            onClick={onToggleSlowedReverb}
+            className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              slowedReverbActive
+                ? "border-[#E59A3C] bg-[#E59A3C] text-[#121110] hover:bg-[#F0AE52]"
+                : "border-[#E59A3C]/45 bg-[#E59A3C]/12 text-[#F0AE52] hover:bg-[#E59A3C]/22"
+            }`}
+          >
+            <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{slowedReverbActive ? "Slowed + Reverb On" : "Slowed + Reverb"}</span>
+          </button>
+          <span className="text-[11px] text-[#9A9286] hidden sm:inline">
+            {slowedReverbActive ? "0.85x pitch drop · Hall reverb · Warm tape" : "One-tap 0.85x analog pitch drop & hall reverb"}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-medium text-[#9A9286] mr-1">A-B Repeat</span>
+          <button
+            type="button"
+            disabled={!hasPlayableAudio}
+            onClick={onSetLoopPointA}
+            className={`h-9 rounded-md border px-2.5 font-mono text-xs tabular-nums transition-colors disabled:opacity-40 whitespace-nowrap cursor-pointer ${
+              abLoop.pointA !== null
+                ? "border-[#E59A3C]/65 bg-[#E59A3C]/18 text-[#F0AE52]"
+                : "border-[#F3EFE8]/[0.1] bg-[#1A1917] text-[#F3EFE8] hover:border-[#E59A3C]/50"
+            }`}
+          >
+            {abLoop.pointA !== null ? `A ${formatTimecode(abLoop.pointA)}` : "Set A"}
+          </button>
+
+          <button
+            type="button"
+            disabled={!hasPlayableAudio || abLoop.pointA === null}
+            onClick={onSetLoopPointB}
+            className={`h-9 rounded-md border px-2.5 font-mono text-xs tabular-nums transition-colors disabled:opacity-40 whitespace-nowrap cursor-pointer ${
+              abLoop.pointB !== null
+                ? "border-[#E59A3C]/65 bg-[#E59A3C]/18 text-[#F0AE52]"
+                : "border-[#F3EFE8]/[0.1] bg-[#1A1917] text-[#F3EFE8] hover:border-[#E59A3C]/50"
+            }`}
+          >
+            {abLoop.pointB !== null ? `B ${formatTimecode(abLoop.pointB)}` : "Set B"}
+          </button>
+
+          {(abLoop.pointA !== null || abLoop.pointB !== null) && (
+            <button
+              type="button"
+              onClick={onClearABLoop}
+              aria-label="Clear A-B loop markers"
+              className="inline-flex h-9 items-center gap-1 rounded-md border border-[#F3EFE8]/[0.1] bg-[#23211E] px-2.5 text-xs text-[#9A9286] hover:text-[#F3EFE8] cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Clear</span>
+            </button>
+          )}
         </div>
       </div>
 

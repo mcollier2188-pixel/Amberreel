@@ -1,7 +1,9 @@
 import "dotenv/config";
 import crypto from "crypto";
+import fs from "fs";
+import http from "http";
 import express from "express";
-import type { Request, Response } from "express";
+import type { NextFunction, Request, Response } from "express";
 import path from "path";
 import { fileURLToPath } from "url";
 import { GoogleGenAI, Type } from "@google/genai";
@@ -11,6 +13,158 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+const PRIVATE_OWNER_EMAIL = (process.env.PRIVATE_OWNER_EMAIL || "mcollier2188@gmail.com").trim().toLowerCase();
+
+function loadFirebaseProjectId(): string {
+  try {
+    const cfgPath = path.resolve(__dirname, "firebase-applet-config.json");
+    const raw = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as { projectId?: string };
+    if (raw.projectId && raw.projectId !== "remixed-project-id") {
+      return raw.projectId.trim();
+    }
+  } catch {
+    // Fall back to environment variable if config is unavailable
+  }
+  return (process.env.FIREBASE_PROJECT_ID || "").trim();
+}
+
+const FIREBASE_PROJECT_ID = loadFirebaseProjectId();
+const FIREBASE_CERTS_URL =
+  "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
+
+let cachedFirebaseCerts: Record<string, string> = {};
+let cachedFirebaseCertsExpiry = 0;
+
+async function getFirebasePublicCerts(forceRefresh = false): Promise<Record<string, string>> {
+  if (!forceRefresh && Date.now() < cachedFirebaseCertsExpiry && Object.keys(cachedFirebaseCerts).length > 0) {
+    return cachedFirebaseCerts;
+  }
+  const certRes = await fetch(FIREBASE_CERTS_URL);
+  if (!certRes.ok) {
+    throw new Error("Could not fetch Firebase signing certificates.");
+  }
+  const cacheControl = certRes.headers.get("cache-control") || "";
+  const maxAgeMatch = /max-age=(\d+)/i.exec(cacheControl);
+  const maxAgeSec = maxAgeMatch ? Math.max(60, Math.min(86400, Number(maxAgeMatch[1]))) : 3600;
+  const certs = (await certRes.json()) as Record<string, string>;
+  cachedFirebaseCerts = certs;
+  cachedFirebaseCertsExpiry = Date.now() + maxAgeSec * 1000;
+  return certs;
+}
+
+interface VerifiedOwnerClaims {
+  uid: string;
+  email: string;
+}
+
+async function verifyPrivateOwnerIdToken(token: string): Promise<VerifiedOwnerClaims> {
+  if (!FIREBASE_PROJECT_ID) {
+    throw Object.assign(new Error("Firebase project is not configured on the server."), { statusCode: 500 });
+  }
+  const parts = token.split(".");
+  if (parts.length !== 3) {
+    throw Object.assign(new Error("Invalid authentication token."), { statusCode: 401 });
+  }
+  const [headerB64, payloadB64, signatureB64] = parts;
+
+  let header: { alg?: string; kid?: string };
+  let payload: {
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    auth_time?: number;
+    email?: string;
+    email_verified?: boolean;
+  };
+  try {
+    header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8"));
+    payload = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+  } catch {
+    throw Object.assign(new Error("Malformed authentication token."), { statusCode: 401 });
+  }
+
+  if (header.alg !== "RS256" || typeof header.kid !== "string" || !header.kid) {
+    throw Object.assign(new Error("Unsupported authentication token algorithm."), { statusCode: 401 });
+  }
+
+  let certs = await getFirebasePublicCerts(false);
+  let certPem = certs[header.kid];
+  if (!certPem) {
+    certs = await getFirebasePublicCerts(true);
+    certPem = certs[header.kid];
+  }
+  if (!certPem) {
+    throw Object.assign(new Error("Authentication signing key not recognized."), { statusCode: 401 });
+  }
+
+  const verifier = crypto.createVerify("RSA-SHA256");
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const isValidSignature = verifier.verify(certPem, Buffer.from(signatureB64, "base64url"));
+  if (!isValidSignature) {
+    throw Object.assign(new Error("Invalid authentication signature."), { statusCode: 401 });
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (
+    typeof payload.exp !== "number" ||
+    payload.exp <= nowSec ||
+    typeof payload.iat !== "number" ||
+    payload.iat > nowSec + 300 ||
+    (typeof payload.auth_time === "number" && payload.auth_time > nowSec + 300)
+  ) {
+    throw Object.assign(new Error("Your studio session expired. Please sign in again."), { statusCode: 401 });
+  }
+
+  const expectedIssuer = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
+  if (
+    payload.aud !== FIREBASE_PROJECT_ID ||
+    payload.iss !== expectedIssuer ||
+    typeof payload.sub !== "string" ||
+    !payload.sub ||
+    payload.sub.length > 128
+  ) {
+    throw Object.assign(new Error("Authentication token audience mismatch."), { statusCode: 401 });
+  }
+
+  const tokenEmail = typeof payload.email === "string" ? payload.email.trim().toLowerCase() : "";
+  if (payload.email_verified !== true || !tokenEmail || tokenEmail !== PRIVATE_OWNER_EMAIL) {
+    throw Object.assign(new Error("Access restricted to the private studio owner."), { statusCode: 403 });
+  }
+
+  return { uid: payload.sub, email: tokenEmail };
+}
+
+async function requirePrivateOwner(req: Request, res: Response, next: NextFunction): Promise<void> {
+  const headerToken = req.header("x-firebase-auth")?.trim() || "";
+  const authHeader = req.header("authorization") || "";
+  const bearerToken =
+    !headerToken && authHeader.startsWith("Bearer ") && !req.path.startsWith("/spotify")
+      ? authHeader.slice(7).trim()
+      : "";
+  const token = headerToken || bearerToken;
+
+  if (!token) {
+    res.status(401).json({ error: "Private studio authentication required. Please sign in with Google." });
+    return;
+  }
+
+  try {
+    await verifyPrivateOwnerIdToken(token);
+    next();
+  } catch (err) {
+    const statusCode =
+      typeof err === "object" && err !== null && "statusCode" in err
+        ? Number((err as { statusCode?: number }).statusCode)
+        : 401;
+    res.status(statusCode === 403 ? 403 : 401).json({
+      error: err instanceof Error ? err.message : "Unauthorized private studio access.",
+    });
+  }
+}
 
 const VALID_MOOD_IDS = [
   "midnight-study",
@@ -266,10 +420,13 @@ async function startServer() {
   app.get("/api/health", (_req: Request, res: Response) => {
     res.json({
       ok: true,
-      hasApiKey: Boolean(process.env.GEMINI_API_KEY),
-      hasYouTubeKey: Boolean(process.env.YOUTUBE_API_KEY),
-      hasSpotifyConfig: Boolean(process.env.SPOTIFY_CLIENT_ID && process.env.SPOTIFY_CLIENT_SECRET),
+      privateMode: true,
     });
+  });
+
+  // Enforce private single-owner authentication across every studio API endpoint
+  app.use("/api", (req: Request, res: Response, next: NextFunction) => {
+    void requirePrivateOwner(req, res, next);
   });
 
   // Safe Universal Streaming URL Resolver (YouTube, YouTube Music, Spotify, SoundCloud, Direct HTTPS Radio)
@@ -1411,10 +1568,17 @@ async function startServer() {
     }
   });
 
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        hmr: process.env.DISABLE_HMR === "true" ? false : { server: httpServer },
+        ws: { server: httpServer },
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
@@ -1426,7 +1590,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`AmberReel studio server listening on http://0.0.0.0:${PORT}`);
   });
 }

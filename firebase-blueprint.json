@@ -29,6 +29,26 @@
         "pomodoroLongMin": {
           "type": "integer"
         },
+        "currentStreakDays": {
+          "type": "integer"
+        },
+        "longestStreakDays": {
+          "type": "integer"
+        },
+        "lastFocusDate": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "todayFocusDate": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "todayFocusMinutes": {
+          "type": "integer"
+        },
+        "totalFocusMinutes": {
+          "type": "integer"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -320,12 +340,56 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "FocusTask": {
+      "title": "FocusTask",
+      "description": "Private owner Pomodoro checklist item synced across devices.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "completed": {
+          "type": "boolean"
+        },
+        "activeForSession": {
+          "type": "boolean"
+        },
+        "completedPomodoros": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "completed",
+        "activeForSession",
+        "completedPomodoros",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Owner-scoped studio profile and Pomodoro focus preferences."
+      "description": "Owner-scoped studio profile, Pomodoro focus preferences, and daily streak totals."
     },
     "/users/{userId}/tracks/{trackId}": {
       "schema": { "$ref": "#/entities/TrackRecord" },
@@ -338,6 +402,10 @@
     "/users/{userId}/streamItems/{itemId}": {
       "schema": { "$ref": "#/entities/StreamItem" },
       "description": "Owner-scoped saved YouTube, Spotify, SoundCloud, and live radio streaming items."
+    },
+    "/users/{userId}/focusTasks/{taskId}": {
+      "schema": { "$ref": "#/entities/FocusTask" },
+      "description": "Owner-scoped private Pomodoro checklist tasks."
     }
   }
 }

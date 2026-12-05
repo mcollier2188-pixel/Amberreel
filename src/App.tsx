@@ -6,9 +6,14 @@ import { BottomMiniPlayer } from "./components/BottomMiniPlayer";
 import { CloudSyncBar } from "./components/CloudSyncBar";
 import { ComposerConsole } from "./components/ComposerConsole";
 import { ExportStudioModal } from "./components/ExportStudioModal";
+import { FocusTasksPanel } from "./components/FocusTasksPanel";
 import { FoleyMixer } from "./components/FoleyMixer";
 import { FullscreenFocusOverlay } from "./components/FullscreenFocusOverlay";
+import type { FocusWallpaperOption } from "./components/FullscreenFocusOverlay";
+import { JamPadsAndMemoPanel } from "./components/JamPadsAndMemoPanel";
+import { OfflineIndicator } from "./components/OfflineIndicator";
 import { PomodoroPanel } from "./components/PomodoroPanel";
+import { PrivateStudioGate } from "./components/PrivateStudioGate";
 import { RadioPlaylistsPanel } from "./components/RadioPlaylistsPanel";
 import { SessionLibrary } from "./components/SessionLibrary";
 import { StreamHub } from "./components/StreamHub";
@@ -17,6 +22,7 @@ import type { StreamPlayerHandle } from "./components/StreamPlayerHost";
 import { TapeDeck } from "./components/TapeDeck";
 import { TopBar } from "./components/TopBar";
 import { DEFAULT_MASTERING_FX, INSTRUMENT_OPTIONS, MOOD_PRESETS } from "./data/studioPresets";
+import { useMediaSession } from "./hooks/useMediaSession";
 import {
   analyzeScenePhoto,
   dataUrlToBlob,
@@ -32,17 +38,21 @@ import { studioAudio } from "./lib/audioEngine";
 import {
   auth,
   clearWorkspaceAccessToken,
+  deleteFocusTaskFromCloud,
   deletePlaylistFromCloud,
   deleteStreamItemFromCloud,
   deleteTrackFromCloud,
   ensureCloudUserProfile,
   getWorkspaceAccessToken,
+  isAuthorizedOwner,
   signInWithGoogle,
   signOutAccount,
+  subscribeToCloudFocusTasks,
   subscribeToCloudPlaylists,
   subscribeToCloudStreamItems,
   subscribeToCloudTracks,
   syncCloudProfileStats,
+  syncFocusTaskToCloud,
   syncPlaylistToCloud,
   syncStreamItemToCloud,
   syncTrackToCloud,
@@ -61,22 +71,39 @@ import {
   setSpotifySessionToken,
 } from "./lib/streamApi";
 import {
+  deleteCustomWallpaper,
+  deleteFocusTask,
   deletePlaylist,
   deleteStreamItem,
   deleteTrack,
+  getAllCustomWallpapers,
+  getAllFocusTasks,
   getAllPlaylists,
   getAllStreamItems,
   getAllTracks,
+  getLocalDateStamp,
+  loadFocusStreakStats,
   loadMixerDefaults,
   loadPomodoroDurations,
+  loadSelectedWallpaperId,
+  loadVisualizerMode,
+  saveCustomWallpaper,
+  saveFocusStreakStats,
+  saveFocusTask,
   saveMixerDefaults,
   savePlaylist,
   savePomodoroDurations,
+  saveSelectedWallpaperId,
   saveStreamItem,
   saveTrack,
+  saveVisualizerMode,
 } from "./lib/trackDb";
 import type {
+  ABLoopState,
   CuratedScene,
+  CustomWallpaperRecord,
+  FocusStreakStats,
+  FocusTask,
   MasteringFxState,
   MixerSettings,
   PomodoroDurations,
@@ -90,6 +117,7 @@ import type {
   StudioView,
   StudyPlaylist,
   TrackLengthMode,
+  VisualizerMode,
 } from "./types/studio";
 
 const DEFAULT_MIXER: MixerSettings = {
@@ -100,6 +128,16 @@ const DEFAULT_MIXER: MixerSettings = {
   fireplaceLevel: 0,
   nightWindLevel: 0,
   softKeysLevel: 0,
+  pinkNoiseLevel: 0,
+  brownNoiseLevel: 0,
+  whiteNoiseLevel: 0,
+  binaural: {
+    enabled: false,
+    preset: "alpha",
+    carrierHz: 200,
+    beatHz: 10,
+    level: 22,
+  },
   playbackRate: 1.0,
   preservePitch: true,
   isLooping: true,
@@ -158,12 +196,19 @@ export default function App() {
       ? {
           ...DEFAULT_MIXER,
           ...saved,
+          binaural: saved.binaural
+            ? { ...DEFAULT_MIXER.binaural!, ...saved.binaural }
+            : { ...DEFAULT_MIXER.binaural! },
           fx: saved.fx ? { ...DEFAULT_MASTERING_FX, ...saved.fx } : { ...DEFAULT_MASTERING_FX },
         }
       : DEFAULT_MIXER;
   });
 
-  // Pomodoro & Fullscreen Focus state
+  // Slowed + Reverb & A-B Loop state
+  const [slowedReverbActive, setSlowedReverbActive] = useState<boolean>(false);
+  const [abLoop, setAbLoop] = useState<ABLoopState>({ pointA: null, pointB: null });
+
+  // Pomodoro, Focus Checklist, Streaks, Visualizer & Custom Wallpapers state
   const [pomodoroDurations, setPomodoroDurations] = useState<PomodoroDurations>(() => loadPomodoroDurations());
   const [pomodoroPhase, setPomodoroPhase] = useState<PomodoroPhase>("focus");
   const [secondsRemaining, setSecondsRemaining] = useState<number>(() => loadPomodoroDurations().focus * 60);
@@ -173,6 +218,11 @@ export default function App() {
   const [fullscreenFocusOpen, setFullscreenFocusOpen] = useState<boolean>(false);
   const [sleepMinutes, setSleepMinutes] = useState<number | null>(null);
   const [sleepSecondsRemaining, setSleepSecondsRemaining] = useState<number | null>(null);
+  const [focusTasks, setFocusTasks] = useState<FocusTask[]>([]);
+  const [streakStats, setStreakStats] = useState<FocusStreakStats>(() => loadFocusStreakStats());
+  const [visualizerMode, setVisualizerMode] = useState<VisualizerMode>(() => loadVisualizerMode());
+  const [selectedWallpaperId, setSelectedWallpaperId] = useState<string>(() => loadSelectedWallpaperId());
+  const [customWallpaperOptions, setCustomWallpaperOptions] = useState<FocusWallpaperOption[]>([]);
 
   // Stream Hub & Unified Up Next Queue state
   const [savedStreams, setSavedStreams] = useState<StreamItem[]>([]);
@@ -207,6 +257,12 @@ export default function App() {
   const streamPlayerRef = useRef<StreamPlayerHandle | null>(null);
   const deckUrlsRef = useRef<{ A: string | null; B: string | null }>({ A: null, B: null });
   const localVideoObjectUrlRef = useRef<string | null>(null);
+  const wallpaperUrlsRef = useRef<Map<string, string>>(new Map());
+  const preSlowedSnapshotRef = useRef<{
+    playbackRate: number;
+    preservePitch: boolean;
+    fx: MasteringFxState;
+  } | null>(null);
   const skipNextDeckLoadRef = useRef<boolean>(false);
   const crossfadeLockRef = useRef<boolean>(false);
 
@@ -223,6 +279,12 @@ export default function App() {
   queueRef.current = queue;
   const queueIndexRef = useRef<number>(queueIndex);
   queueIndexRef.current = queueIndex;
+  const abLoopRef = useRef<ABLoopState>(abLoop);
+  abLoopRef.current = abLoop;
+  const focusTasksRef = useRef<FocusTask[]>(focusTasks);
+  focusTasksRef.current = focusTasks;
+  const streakStatsRef = useRef<FocusStreakStats>(streakStats);
+  streakStatsRef.current = streakStats;
 
   const activeTrack = useMemo(
     () => tracks.find((t) => t.id === activeTrackId) ?? null,
@@ -241,9 +303,19 @@ export default function App() {
       .sort((a, b) => (a.takeLabel || "").localeCompare(b.takeLabel || ""));
   }, [tracks, activeTrack]);
 
-  // Bind Dual Audio Elements to Web Audio studio engine & clean up local video object URLs on unmount
+  const activeFocusTask = useMemo(
+    () =>
+      focusTasks.find((t) => t.activeForSession && !t.completed) ??
+      focusTasks.find((t) => !t.completed) ??
+      null,
+    [focusTasks]
+  );
+
+  const isOwner = isAuthorizedOwner(cloudUser);
+
+  // Bind Dual Audio Elements to Web Audio studio engine & clean up object URLs on unmount
   useEffect(() => {
-    if (deckARef.current && deckBRef.current) {
+    if (isOwner && deckARef.current && deckBRef.current) {
       studioAudio.bindAudioElements(deckARef.current, deckBRef.current);
     }
     return () => {
@@ -251,32 +323,54 @@ export default function App() {
         URL.revokeObjectURL(localVideoObjectUrlRef.current);
         localVideoObjectUrlRef.current = null;
       }
+      wallpaperUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+      wallpaperUrlsRef.current.clear();
     };
-  }, []);
+  }, [isOwner]);
 
-  // Load local IndexedDB tracks, playlists, and saved external streams on mount
+  // Load local IndexedDB tracks, playlists, streams, focus tasks & custom wallpapers once owner is verified
   useEffect(() => {
+    if (!authReady || !isOwner) return;
     let mounted = true;
     Promise.all([
       getAllTracks().catch(() => []),
       getAllPlaylists().catch(() => []),
       getAllStreamItems().catch(() => []),
-    ]).then(([loadedTracks, loadedPlaylists, loadedStreams]) => {
+      getAllFocusTasks().catch(() => []),
+      getAllCustomWallpapers().catch(() => []),
+    ]).then(([loadedTracks, loadedPlaylists, loadedStreams, loadedTasks, loadedWallpapers]) => {
       if (!mounted) return;
       setTracks(loadedTracks);
       setPlaylists(loadedPlaylists);
       setSavedStreams(loadedStreams);
+      setFocusTasks(loadedTasks);
+
+      wallpaperUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+      wallpaperUrlsRef.current.clear();
+      const wpOptions: FocusWallpaperOption[] = loadedWallpapers.map((wp) => {
+        const objectUrl = URL.createObjectURL(wp.blob);
+        wallpaperUrlsRef.current.set(wp.id, objectUrl);
+        return {
+          id: wp.id,
+          label: wp.name,
+          kind: wp.kind === "video" ? "custom-video" : "custom-image",
+          src: objectUrl,
+        };
+      });
+      setCustomWallpaperOptions(wpOptions);
+
       if (loadedTracks.length > 0) {
-        setActiveTrackId(loadedTracks[0].id);
+        setActiveTrackId((prev) => prev ?? loadedTracks[0].id);
       }
     });
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [authReady, isOwner]);
 
-  // Load YouTube & Spotify integration status on mount
+  // Load YouTube & Spotify integration status only once owner is verified
   useEffect(() => {
+    if (!authReady || !isOwner) return;
     let mounted = true;
     fetchYouTubeStatus()
       .then((res) => {
@@ -291,7 +385,7 @@ export default function App() {
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [authReady, isOwner]);
 
   // Load Spotify playlists whenever connected
   useEffect(() => {
@@ -359,13 +453,14 @@ export default function App() {
     return () => window.removeEventListener("message", handleMessage);
   }, []);
 
-  // Firebase Auth listener (clears in-memory Workspace token on sign-out)
+  // Firebase Auth listener (clears in-memory tokens when signed out or unauthorized)
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
       setCloudUser(user);
       setAuthReady(true);
-      if (!user) {
+      if (!user || !isAuthorizedOwner(user)) {
         clearWorkspaceAccessToken();
+        setSpotifySessionToken(null);
         setHasDriveToken(false);
         setSyncStatus("signed-out");
       } else {
@@ -375,24 +470,27 @@ export default function App() {
     return unsub;
   }, []);
 
-  // Firebase Cloud Sync subscriptions (only when authReady && verified user)
+  // Firebase Cloud Sync subscriptions (strictly gated to verified private owner)
   useEffect(() => {
-    if (!authReady || !cloudUser) return;
+    if (!authReady || !cloudUser || !isOwner) return;
     let cancelled = false;
     setSyncStatus("syncing");
 
     let unsubTracks: (() => void) | null = null;
     let unsubPlaylists: (() => void) | null = null;
     let unsubStreams: (() => void) | null = null;
+    let unsubFocusTasks: (() => void) | null = null;
 
-    ensureCloudUserProfile(cloudUser, pomodoroDurations, completedSessions)
+    ensureCloudUserProfile(cloudUser, pomodoroDurations, completedSessions, streakStatsRef.current)
       .then((profile) => {
         if (cancelled) return;
         setPomodoroDurations(profile.durations);
         savePomodoroDurations(profile.durations);
         setCompletedSessions(profile.completedSessions);
+        setStreakStats(profile.streakStats);
+        saveFocusStreakStats(profile.streakStats);
 
-        // Push any local-only tracks & saved streams up to Firestore once on sign-in
+        // Push any local-only tracks, saved streams & focus tasks up to Firestore once on sign-in
         const unsyncedLocals = tracksRef.current.filter((t) => !t.syncedToCloud).slice(0, 15);
         for (const localTrack of unsyncedLocals) {
           void syncTrackToCloud(cloudUser.uid, localTrack).catch(() => {});
@@ -400,6 +498,10 @@ export default function App() {
         const unsyncedStreams = savedStreamsRef.current.filter((s) => !s.syncedToCloud).slice(0, 20);
         for (const localStream of unsyncedStreams) {
           void syncStreamItemToCloud(cloudUser.uid, localStream).catch(() => {});
+        }
+        const unsyncedTasks = focusTasksRef.current.filter((t) => !t.syncedToCloud).slice(0, 30);
+        for (const localTask of unsyncedTasks) {
+          void syncFocusTaskToCloud(cloudUser.uid, localTask).catch(() => {});
         }
 
         unsubTracks = subscribeToCloudTracks(
@@ -472,6 +574,25 @@ export default function App() {
             if (!cancelled) setSyncStatus("error");
           }
         );
+
+        unsubFocusTasks = subscribeToCloudFocusTasks(
+          cloudUser.uid,
+          (cloudTasks) => {
+            if (cancelled) return;
+            setFocusTasks((prev) => {
+              const byId = new Map<string, FocusTask>();
+              for (const local of prev) byId.set(local.id, local);
+              for (const cloud of cloudTasks) {
+                byId.set(cloud.id, cloud);
+                void saveFocusTask(cloud).catch(() => {});
+              }
+              return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
+            });
+          },
+          () => {
+            if (!cancelled) setSyncStatus("error");
+          }
+        );
       })
       .catch(() => {
         if (!cancelled) setSyncStatus("error");
@@ -482,11 +603,13 @@ export default function App() {
       unsubTracks?.();
       unsubPlaylists?.();
       unsubStreams?.();
+      unsubFocusTasks?.();
     };
-  }, [authReady, cloudUser?.uid]);
+  }, [authReady, cloudUser?.uid, isOwner]);
 
   // Load audio source onto active deck when activeTrack changes (unless swapped via crossfade)
   useEffect(() => {
+    setAbLoop({ pointA: null, pointB: null });
     const activeEl = studioAudio.getActiveAudioElement();
     const inactiveEl = studioAudio.getInactiveAudioElement();
     if (!activeEl) return;
@@ -652,6 +775,16 @@ export default function App() {
 
     if (!activeTrack?.audioBlob || !isPlaying || crossfadeLockRef.current) return;
 
+    // Case 0: Active A-B Repeat Markers take priority over loop/radio wraparound
+    const { pointA, pointB } = abLoopRef.current;
+    if (pointA !== null && pointB !== null && pointB > pointA + 0.3) {
+      if (nowSec >= pointB - 0.04) {
+        el.currentTime = pointA;
+        setCurrentTime(pointA);
+      }
+      return;
+    }
+
     const total = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : activeTrack.durationSeconds || 30;
     const trimStart = Math.max(0, activeTrack.trimStartSec || 0);
     const trimEnd = activeTrack.trimEndSec > trimStart + 1 ? Math.min(total, activeTrack.trimEndSec) : total;
@@ -714,6 +847,46 @@ export default function App() {
         studioAudio.playFocusChime();
 
         if (pomodoroPhase === "focus") {
+          const today = getLocalDateStamp();
+          const yesterday = getLocalDateStamp(new Date(Date.now() - 86400000));
+          const prevStreaks = streakStatsRef.current;
+          const nextCurrentStreak =
+            prevStreaks.lastFocusDate === today
+              ? Math.max(1, prevStreaks.currentStreakDays)
+              : prevStreaks.lastFocusDate === yesterday
+                ? prevStreaks.currentStreakDays + 1
+                : 1;
+          const nextStreaks: FocusStreakStats = {
+            currentStreakDays: nextCurrentStreak,
+            longestStreakDays: Math.max(prevStreaks.longestStreakDays, nextCurrentStreak),
+            lastFocusDate: today,
+            todayFocusDate: today,
+            todayFocusMinutes:
+              (prevStreaks.todayFocusDate === today ? prevStreaks.todayFocusMinutes : 0) +
+              pomodoroDurations.focus,
+            totalFocusMinutes: prevStreaks.totalFocusMinutes + pomodoroDurations.focus,
+          };
+          setStreakStats(nextStreaks);
+          saveFocusStreakStats(nextStreaks);
+
+          // Credit active focus task with +1 completed Pomodoro session
+          const pinnedTask =
+            focusTasksRef.current.find((t) => t.activeForSession && !t.completed) ??
+            focusTasksRef.current.find((t) => !t.completed);
+          if (pinnedTask) {
+            const incremented: FocusTask = {
+              ...pinnedTask,
+              completedPomodoros: pinnedTask.completedPomodoros + 1,
+              updatedAt: Date.now(),
+              syncedToCloud: Boolean(cloudUser),
+            };
+            setFocusTasks((prev) => prev.map((t) => (t.id === incremented.id ? incremented : t)));
+            void saveFocusTask(incremented).catch(() => {});
+            if (cloudUser) {
+              void syncFocusTaskToCloud(cloudUser.uid, incremented).catch(() => {});
+            }
+          }
+
           setCompletedSessions((prev) => {
             const nextCount = prev + 1;
             if (cloudUser) {
@@ -721,7 +894,8 @@ export default function App() {
                 cloudUser.uid,
                 cloudUser.displayName || "AmberReel Creator",
                 pomodoroDurations,
-                nextCount
+                nextCount,
+                nextStreaks
               ).catch(() => {});
             }
             return nextCount;
@@ -732,7 +906,7 @@ export default function App() {
           }
           setNotice({
             type: "success",
-            text: "Focus block complete. Take a short breather—playback has been paused.",
+            text: `Focus block complete (${nextStreaks.currentStreakDays}-day streak · ${nextStreaks.todayFocusMinutes}m today). Playback paused for your breather.`,
           });
         } else {
           setNotice({
@@ -1234,6 +1408,73 @@ export default function App() {
     setCurrentTime(next);
   };
 
+  // One-Tap Slowed + Reverb Macro & A-B Loop Repeat Markers
+  const handleToggleSlowedReverb = () => {
+    if (!slowedReverbActive) {
+      preSlowedSnapshotRef.current = {
+        playbackRate: mixer.playbackRate,
+        preservePitch: mixer.preservePitch,
+        fx: { ...mixer.fx },
+      };
+      const slowedFx: MasteringFxState = {
+        ...mixer.fx,
+        reverbSpace: "hall",
+        reverbMix: 46,
+        tapeWarmth: 44,
+        eqLowDb: 2,
+        eqHighDb: -1.5,
+        eqPreset: "custom",
+      };
+      setMixer((prev) => ({
+        ...prev,
+        playbackRate: 0.85,
+        preservePitch: false,
+        fxBypassed: false,
+        fx: slowedFx,
+      }));
+      setSlowedReverbActive(true);
+    } else {
+      const snap = preSlowedSnapshotRef.current;
+      setMixer((prev) => ({
+        ...prev,
+        playbackRate: snap?.playbackRate ?? 1.0,
+        preservePitch: snap?.preservePitch ?? true,
+        fx: snap?.fx ? { ...snap.fx } : { ...DEFAULT_MASTERING_FX },
+      }));
+      preSlowedSnapshotRef.current = null;
+      setSlowedReverbActive(false);
+    }
+  };
+
+  const handleSetLoopPointA = () => {
+    if (!activeTrack?.audioBlob || duration <= 0) return;
+    const clamped = Math.max(0, Math.min(duration, currentTime));
+    setAbLoop((prev) => ({
+      pointA: clamped,
+      pointB: prev.pointB !== null && prev.pointB > clamped + 0.35 ? prev.pointB : null,
+    }));
+  };
+
+  const handleSetLoopPointB = () => {
+    if (!activeTrack?.audioBlob || duration <= 0) return;
+    const clamped = Math.max(0, Math.min(duration, currentTime));
+    setAbLoop((prev) => {
+      const baseA = prev.pointA !== null ? prev.pointA : Math.max(0, activeTrack.trimStartSec || 0);
+      if (clamped <= baseA + 0.35) {
+        setNotice({
+          type: "error",
+          text: "Point B needs to be at least 0.4s after Point A.",
+        });
+        return prev;
+      }
+      return { pointA: baseA, pointB: clamped };
+    });
+  };
+
+  const handleClearABLoop = () => {
+    setAbLoop({ pointA: null, pointB: null });
+  };
+
   // Stream Hub & Unified Up Next Queue Handlers
   const handlePlayStream = useCallback(
     (item: StreamItem, fromQueueIndex?: number) => {
@@ -1720,6 +1961,9 @@ export default function App() {
           fireplaceLevel: foleyEnabled ? mixer.fireplaceLevel : 0,
           nightWindLevel: foleyEnabled ? mixer.nightWindLevel : 0,
           softKeysLevel: foleyEnabled ? mixer.softKeysLevel : 0,
+          pinkNoiseLevel: foleyEnabled ? mixer.pinkNoiseLevel || 0 : 0,
+          brownNoiseLevel: foleyEnabled ? mixer.brownNoiseLevel || 0 : 0,
+          whiteNoiseLevel: foleyEnabled ? mixer.whiteNoiseLevel || 0 : 0,
         },
         {
           trimStartSec: track.trimStartSec || 0,
@@ -1774,6 +2018,175 @@ export default function App() {
     setNotice({ type: "success", text: `Loaded "${importedTrack.title}" onto the analog deck.` });
   };
 
+  const handleSaveMicMemo = async (blob: Blob, title: string, fallbackDurationSec: number) => {
+    const durationSec = await probeAudioDuration(blob, Math.max(1, fallbackDurationSec));
+    const memoTrack: StudioTrack = {
+      id: crypto.randomUUID(),
+      title,
+      createdAt: Date.now(),
+      lengthMode: durationSec <= 40 ? "clip" : "pro",
+      durationSeconds: durationSec,
+      bpm,
+      moodId,
+      moodLabel: "Mic Memo",
+      instruments: ["Microphone"],
+      promptSummary: "Recorded live with AmberReel Microphone Memo Recorder.",
+      notesText: "",
+      modelUsed: "mic-memo-recorder",
+      audioBlob: blob,
+      mimeType: blob.type || "audio/webm",
+      isFavorite: false,
+      licenseId: generateLicenseId(),
+      trimStartSec: 0,
+      trimEndSec: durationSec,
+      loopCrossfadeSec: 0.25,
+      masteringFx: { ...mixer.fx },
+      syncedToCloud: Boolean(cloudUser),
+    };
+
+    await saveTrack(memoTrack).catch(() => {});
+    if (cloudUser) void syncTrackToCloud(cloudUser.uid, memoTrack).catch(() => {});
+    setTracks((prev) => [memoTrack, ...prev]);
+    setActiveTrackId(memoTrack.id);
+    setNotice({
+      type: "success",
+      text: `Saved mic memo "${title}" to your library and loaded it onto the tape deck.`,
+    });
+  };
+
+  // Focus Tasks, Visualizer & Custom Wallpaper handlers
+  const handleAddFocusTask = (title: string) => {
+    const now = Date.now();
+    const hasActiveUncompleted = focusTasks.some((t) => t.activeForSession && !t.completed);
+    const task: FocusTask = {
+      id: crypto.randomUUID(),
+      title,
+      completed: false,
+      activeForSession: !hasActiveUncompleted,
+      completedPomodoros: 0,
+      createdAt: now,
+      updatedAt: now,
+      syncedToCloud: Boolean(cloudUser),
+    };
+    setFocusTasks((prev) => [task, ...prev]);
+    void saveFocusTask(task).catch(() => {});
+    if (cloudUser) void syncFocusTaskToCloud(cloudUser.uid, task).catch(() => {});
+  };
+
+  const handleToggleFocusTask = (id: string) => {
+    setFocusTasks((prev) =>
+      prev.map((t) => {
+        if (t.id !== id) return t;
+        const updated: FocusTask = {
+          ...t,
+          completed: !t.completed,
+          updatedAt: Date.now(),
+          syncedToCloud: Boolean(cloudUser),
+        };
+        void saveFocusTask(updated).catch(() => {});
+        if (cloudUser) void syncFocusTaskToCloud(cloudUser.uid, updated).catch(() => {});
+        return updated;
+      })
+    );
+  };
+
+  const handleSetActiveFocusTask = (id: string) => {
+    const now = Date.now();
+    setFocusTasks((prev) =>
+      prev.map((t) => {
+        const shouldBeActive = t.id === id && !t.completed;
+        if (t.activeForSession === shouldBeActive) return t;
+        const updated: FocusTask = {
+          ...t,
+          activeForSession: shouldBeActive,
+          updatedAt: now,
+          syncedToCloud: Boolean(cloudUser),
+        };
+        void saveFocusTask(updated).catch(() => {});
+        if (cloudUser) void syncFocusTaskToCloud(cloudUser.uid, updated).catch(() => {});
+        return updated;
+      })
+    );
+  };
+
+  const handleDeleteFocusTask = (id: string) => {
+    setFocusTasks((prev) => prev.filter((t) => t.id !== id));
+    void deleteFocusTask(id).catch(() => {});
+    if (cloudUser) void deleteFocusTaskFromCloud(cloudUser.uid, id).catch(() => {});
+  };
+
+  const handleClearCompletedFocusTasks = () => {
+    const completedIds = focusTasks.filter((t) => t.completed).map((t) => t.id);
+    setFocusTasks((prev) => prev.filter((t) => !t.completed));
+    for (const id of completedIds) {
+      void deleteFocusTask(id).catch(() => {});
+      if (cloudUser) void deleteFocusTaskFromCloud(cloudUser.uid, id).catch(() => {});
+    }
+  };
+
+  const handleChangeVisualizerMode = (mode: VisualizerMode) => {
+    setVisualizerMode(mode);
+    saveVisualizerMode(mode);
+  };
+
+  const handleSelectWallpaper = (id: string) => {
+    setSelectedWallpaperId(id);
+    saveSelectedWallpaperId(id);
+  };
+
+  const handleUploadWallpaper = async (file: File) => {
+    const isImage = ["image/jpeg", "image/png", "image/webp"].includes(file.type);
+    const isVideo = ["video/mp4", "video/webm"].includes(file.type);
+    if (!isImage && !isVideo) {
+      setNotice({
+        type: "error",
+        text: "Please upload a JPEG/PNG/WebP image or an MP4/WebM looping video.",
+      });
+      return;
+    }
+    if (file.size > 40 * 1024 * 1024) {
+      setNotice({ type: "error", text: "Custom focus wallpaper must be 40 MB or smaller." });
+      return;
+    }
+
+    const record: CustomWallpaperRecord = {
+      id: `wp_${crypto.randomUUID()}`,
+      name: file.name.replace(/\.[^.]+$/, "").slice(0, 48) || "Custom Scene",
+      kind: isVideo ? "video" : "image",
+      mimeType: file.type,
+      blob: file,
+      createdAt: Date.now(),
+    };
+    await saveCustomWallpaper(record).catch(() => {});
+    const objectUrl = URL.createObjectURL(file);
+    wallpaperUrlsRef.current.set(record.id, objectUrl);
+    const option: FocusWallpaperOption = {
+      id: record.id,
+      label: record.name,
+      kind: isVideo ? "custom-video" : "custom-image",
+      src: objectUrl,
+    };
+    setCustomWallpaperOptions((prev) => [option, ...prev]);
+    handleSelectWallpaper(record.id);
+    setNotice({
+      type: "success",
+      text: `Saved custom Focus Mode wallpaper "${record.name}" locally on this device.`,
+    });
+  };
+
+  const handleDeleteCustomWallpaper = (id: string) => {
+    const existingUrl = wallpaperUrlsRef.current.get(id);
+    if (existingUrl) {
+      URL.revokeObjectURL(existingUrl);
+      wallpaperUrlsRef.current.delete(id);
+    }
+    void deleteCustomWallpaper(id).catch(() => {});
+    setCustomWallpaperOptions((prev) => prev.filter((wp) => wp.id !== id));
+    if (selectedWallpaperId === id) {
+      handleSelectWallpaper("auto");
+    }
+  };
+
   // Cloud Sign-in / Sign-out & Google Picker Workspace Token Helper
   const obtainWorkspaceToken = async (): Promise<string | null> => {
     const existing = getWorkspaceAccessToken();
@@ -1797,10 +2210,19 @@ export default function App() {
     setNotice(null);
     try {
       const { user, accessToken } = await signInWithGoogle();
+      if (!isAuthorizedOwner(user)) {
+        clearWorkspaceAccessToken();
+        setHasDriveToken(false);
+        setNotice({
+          type: "error",
+          text: `${user.email || "This account"} is not authorized to access this private studio.`,
+        });
+        return;
+      }
       setHasDriveToken(Boolean(accessToken));
       setNotice({
         type: "success",
-        text: `Signed in as ${user.displayName || user.email}. Cloud library sync and Google Picker are ready.`,
+        text: `Unlocked private studio as ${user.displayName || user.email}. Cloud library and Google Picker are ready.`,
       });
     } catch (err) {
       setNotice({
@@ -1813,9 +2235,28 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    pauseTrackPlayback();
+    streamPlayerRef.current?.stopAll();
+    setFoleyEnabled(false);
+    setIsRadioRunning(false);
+    setSpotifySessionToken(null);
+    setTracks([]);
+    setPlaylists([]);
+    setSavedStreams([]);
+    setFocusTasks([]);
+    wallpaperUrlsRef.current.forEach((url) => URL.revokeObjectURL(url));
+    wallpaperUrlsRef.current.clear();
+    setCustomWallpaperOptions([]);
+    setAbLoop({ pointA: null, pointB: null });
+    setSlowedReverbActive(false);
+    preSlowedSnapshotRef.current = null;
+    setActiveTrackId(null);
+    setActiveStream(null);
+    setQueue([]);
+    setQueueIndex(-1);
     await signOutAccount();
     setHasDriveToken(false);
-    setNotice({ type: "success", text: "Signed out. Your local studio tapes remain stored in this browser." });
+    setNotice(null);
   };
 
   const handlePickDriveScene = async () => {
@@ -1902,6 +2343,9 @@ export default function App() {
             fireplaceLevel: foleyEnabled ? mixer.fireplaceLevel : 0,
             nightWindLevel: foleyEnabled ? mixer.nightWindLevel : 0,
             softKeysLevel: foleyEnabled ? mixer.softKeysLevel : 0,
+            pinkNoiseLevel: foleyEnabled ? mixer.pinkNoiseLevel || 0 : 0,
+            brownNoiseLevel: foleyEnabled ? mixer.brownNoiseLevel || 0 : 0,
+            whiteNoiseLevel: foleyEnabled ? mixer.whiteNoiseLevel || 0 : 0,
           },
           {
             trimStartSec: track.trimStartSec || 0,
@@ -1981,7 +2425,8 @@ export default function App() {
         cloudUser.uid,
         cloudUser.displayName || "AmberReel Creator",
         next,
-        completedSessions
+        completedSessions,
+        streakStatsRef.current
       ).catch(() => {});
     }
   };
@@ -2015,6 +2460,7 @@ export default function App() {
 
   // Global Studio Keyboard Shortcuts (Space, M, L, B, F, Left/Right seek)
   useEffect(() => {
+    if (!isOwner) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (exportModalOpen || e.metaKey || e.ctrlKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
@@ -2079,13 +2525,17 @@ export default function App() {
   };
 
   const anyFoleyActive =
-    foleyEnabled &&
-    (mixer.rainLevel > 0 ||
-      mixer.vinylLevel > 0 ||
-      mixer.cafeLevel > 0 ||
-      mixer.fireplaceLevel > 0 ||
-      mixer.nightWindLevel > 0 ||
-      mixer.softKeysLevel > 0);
+    (foleyEnabled &&
+      (mixer.rainLevel > 0 ||
+        mixer.vinylLevel > 0 ||
+        mixer.cafeLevel > 0 ||
+        mixer.fireplaceLevel > 0 ||
+        mixer.nightWindLevel > 0 ||
+        mixer.softKeysLevel > 0 ||
+        (mixer.pinkNoiseLevel || 0) > 0 ||
+        (mixer.brownNoiseLevel || 0) > 0 ||
+        (mixer.whiteNoiseLevel || 0) > 0)) ||
+    Boolean(mixer.binaural?.enabled);
 
   const miniPlayerVisible =
     (activePlaybackSource === "stream" && Boolean(activeStream)) ||
@@ -2095,6 +2545,66 @@ export default function App() {
   const unifiedPlaying = activePlaybackSource === "stream" ? isStreamPlaying : isPlaying;
   const unifiedCurrentTime = activePlaybackSource === "stream" ? streamCurrentTime : currentTime;
   const unifiedDuration = activePlaybackSource === "stream" ? streamDuration : duration;
+
+  // OS Lock-Screen & Bluetooth Headset Controls (Media Session API)
+  useMediaSession({
+    title:
+      activePlaybackSource === "stream" && activeStream
+        ? activeStream.title
+        : activeTrack?.title || "AmberReel Studio",
+    artist:
+      activePlaybackSource === "stream" && activeStream
+        ? activeStream.subtitle || "AmberReel Stream"
+        : activeTrack
+          ? `${activeTrack.bpm} BPM · ${activeTrack.moodLabel}`
+          : "AmberReel Private Studio",
+    album: "AmberReel Studio",
+    artworkUrl:
+      activePlaybackSource === "stream" && activeStream
+        ? activeStream.artworkUrl || undefined
+        : activeTrack?.coverArtDataUrl || activeTrack?.sceneThumbnailUrl || undefined,
+    isPlaying: unifiedPlaying,
+    currentTime: unifiedCurrentTime,
+    duration: unifiedDuration,
+    playbackRate: mixer.playbackRate,
+    onPlay: () => {
+      if (activePlaybackSource === "stream" && activeStream) {
+        streamPlayerRef.current?.resume();
+      } else if (activeTrack?.audioBlob) {
+        void startTrackPlaybackAt();
+      }
+    },
+    onPause: () => {
+      if (activePlaybackSource === "stream" && activeStream) {
+        streamPlayerRef.current?.pause();
+      } else {
+        pauseTrackPlayback();
+      }
+    },
+    onPrev: queue.length > 1 ? handleQueuePrev : undefined,
+    onNext: queue.length > 1 ? handleQueueNext : undefined,
+    onSeekTo: (sec) => {
+      if (activePlaybackSource === "stream" && activeStream) {
+        streamPlayerRef.current?.seekTo(sec);
+      } else if (duration > 0) {
+        handleSeek(Math.max(0, Math.min(1, sec / duration)));
+      }
+    },
+  });
+
+  if (!authReady || !isOwner) {
+    return (
+      <PrivateStudioGate
+        authReady={authReady}
+        signedInEmail={cloudUser?.email ?? null}
+        isUnauthorizedUser={Boolean(cloudUser && !isOwner)}
+        isSigningIn={isSigningIn}
+        errorMessage={notice?.type === "error" ? notice.text : null}
+        onSignIn={() => void handleSignIn()}
+        onSignOut={() => void handleSignOut()}
+      />
+    );
+  }
 
   return (
     <div className={`min-h-screen bg-[#121110] text-[#F3EFE8] flex flex-col ${miniPlayerVisible ? "pb-20" : ""}`}>
@@ -2275,9 +2785,15 @@ export default function App() {
                 currentTime={currentTime}
                 duration={duration}
                 mixer={mixer}
+                slowedReverbActive={slowedReverbActive}
+                abLoop={abLoop}
                 onTogglePlay={handleTogglePlay}
                 onRestart={handleRestart}
                 onSeek={handleSeek}
+                onToggleSlowedReverb={handleToggleSlowedReverb}
+                onSetLoopPointA={handleSetLoopPointA}
+                onSetLoopPointB={handleSetLoopPointB}
+                onClearABLoop={handleClearABLoop}
                 onSelectTake={handleSelectTake}
                 onToggleFavorite={handleToggleFavorite}
                 onRenameTrack={handleRenameTrack}
@@ -2305,6 +2821,11 @@ export default function App() {
                   setFoleyEnabled((prev) => !prev);
                 }}
                 onChange={(patch) => setMixer((prev) => ({ ...prev, ...patch }))}
+              />
+
+              <JamPadsAndMemoPanel
+                onSaveMicMemo={handleSaveMicMemo}
+                onError={(message) => setNotice({ type: "error", text: message })}
               />
 
               <PomodoroPanel
@@ -2449,6 +2970,16 @@ export default function App() {
               onEnterFullscreen={handleEnterFullscreen}
             />
 
+            <FocusTasksPanel
+              tasks={focusTasks}
+              streakStats={streakStats}
+              onAddTask={handleAddFocusTask}
+              onToggleTask={handleToggleFocusTask}
+              onSetActiveTask={handleSetActiveFocusTask}
+              onDeleteTask={handleDeleteFocusTask}
+              onClearCompleted={handleClearCompletedFocusTasks}
+            />
+
             <TapeDeck
               track={activeTrack}
               takeSiblings={takeSiblings}
@@ -2464,9 +2995,15 @@ export default function App() {
               currentTime={currentTime}
               duration={duration}
               mixer={mixer}
+              slowedReverbActive={slowedReverbActive}
+              abLoop={abLoop}
               onTogglePlay={handleTogglePlay}
               onRestart={handleRestart}
               onSeek={handleSeek}
+              onToggleSlowedReverb={handleToggleSlowedReverb}
+              onSetLoopPointA={handleSetLoopPointA}
+              onSetLoopPointB={handleSetLoopPointB}
+              onClearABLoop={handleClearABLoop}
               onSelectTake={handleSelectTake}
               onToggleFavorite={handleToggleFavorite}
               onRenameTrack={handleRenameTrack}
@@ -2537,6 +3074,16 @@ export default function App() {
         isTimerRunning={pomodoroRunning}
         sleepMinutes={sleepMinutes}
         sleepSecondsRemaining={sleepSecondsRemaining}
+        visualizerMode={visualizerMode}
+        selectedWallpaperId={selectedWallpaperId}
+        customWallpapers={customWallpaperOptions}
+        activeTask={activeFocusTask}
+        streakStats={streakStats}
+        onChangeVisualizerMode={handleChangeVisualizerMode}
+        onSelectWallpaper={handleSelectWallpaper}
+        onUploadWallpaper={(file) => void handleUploadWallpaper(file)}
+        onDeleteCustomWallpaper={handleDeleteCustomWallpaper}
+        onToggleTaskCompleted={handleToggleFocusTask}
         onClose={handleExitFullscreen}
         onSelectPhase={handleSelectPomodoroPhase}
         onToggleTimer={handleTogglePomodoroRun}
@@ -2549,6 +3096,8 @@ export default function App() {
         }}
         onSeek={handleUnifiedSeek}
       />
+
+      <OfflineIndicator />
 
       {/* Persistent Bottom Mini-Player & Unified Up Next Queue */}
       <BottomMiniPlayer

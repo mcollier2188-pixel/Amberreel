@@ -1,3 +1,4 @@
+import { getFirebaseAuthHeaders } from "./firebase";
 import type { FoleyLevels, SceneImageAttachment, TrackLengthMode } from "../types/studio";
 
 export interface SceneAnalysisResult {
@@ -44,9 +45,10 @@ export interface GenerateCoverResponse {
 }
 
 export async function analyzeScenePhoto(imageBase64: string, mimeType: string): Promise<SceneAnalysisResult> {
+  const authHeaders = await getFirebaseAuthHeaders();
   const res = await fetch("/api/analyze-scene", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...authHeaders },
     body: JSON.stringify({ imageBase64, mimeType }),
   });
   const data = (await res.json()) as SceneAnalysisResult & { error?: string };
@@ -57,9 +59,10 @@ export async function analyzeScenePhoto(imageBase64: string, mimeType: string): 
 }
 
 export async function generateStudioMusic(payload: GenerateMusicRequest): Promise<GenerateMusicResponse> {
+  const authHeaders = await getFirebaseAuthHeaders();
   const res = await fetch("/api/generate-music", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...authHeaders },
     body: JSON.stringify(payload),
   });
   const data = (await res.json()) as GenerateMusicResponse & { error?: string };
@@ -70,9 +73,10 @@ export async function generateStudioMusic(payload: GenerateMusicRequest): Promis
 }
 
 export async function generateCoverArt(payload: GenerateCoverRequest): Promise<GenerateCoverResponse> {
+  const authHeaders = await getFirebaseAuthHeaders();
   const res = await fetch("/api/generate-cover", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...authHeaders },
     body: JSON.stringify(payload),
   });
   const data = (await res.json()) as GenerateCoverResponse & { error?: string };

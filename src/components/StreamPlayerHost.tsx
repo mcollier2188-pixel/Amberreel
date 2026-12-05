@@ -10,6 +10,7 @@ import {
   Sparkles,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
 import { formatTimecode } from "../lib/api";
 import { studioAudio } from "../lib/audioEngine";
@@ -241,12 +242,16 @@ export const StreamPlayerHost = forwardRef<StreamPlayerHandle, StreamPlayerHostP
     const [videoLoop, setVideoLoop] = useState<boolean>(true);
     const [videoSpeed, setVideoSpeed] = useState<number>(1);
     const [videoDspActive, setVideoDspActive] = useState<boolean>(true);
+    const [videoPointA, setVideoPointA] = useState<number | null>(null);
+    const [videoPointB, setVideoPointB] = useState<number | null>(null);
 
     const isPlayingRef = useRef<boolean>(false);
     const activeStreamRef = useRef<StreamItem | null>(activeStream);
     activeStreamRef.current = activeStream;
     const videoLoopRef = useRef<boolean>(videoLoop);
     videoLoopRef.current = videoLoop;
+    const videoABRef = useRef<{ a: number | null; b: number | null }>({ a: null, b: null });
+    videoABRef.current = { a: videoPointA, b: videoPointB };
 
     const effectiveVol = isMuted ? 0 : Math.max(0, Math.min(100, volume));
     const effectiveVolRef = useRef<number>(effectiveVol);
@@ -535,6 +540,8 @@ export const StreamPlayerHost = forwardRef<StreamPlayerHandle, StreamPlayerHostP
         activeStreamRef.current = item;
         setVideoCurrentSec(0);
         setVideoDurationSec(item.durationSeconds || 0);
+        setVideoPointA(null);
+        setVideoPointB(null);
         callbacksRef.current.onProgress(0, item.durationSeconds || 0);
 
         if (item.source === "video") {
@@ -891,6 +898,13 @@ export const StreamPlayerHost = forwardRef<StreamPlayerHandle, StreamPlayerHostP
                       if (activeStreamRef.current?.source !== "video") return;
                       const cur = e.currentTarget.currentTime || 0;
                       const dur = Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : 0;
+                      const { a, b } = videoABRef.current;
+                      if (a !== null && b !== null && b > a + 0.3 && cur >= b) {
+                        e.currentTarget.currentTime = a;
+                        setVideoCurrentSec(a);
+                        callbacksRef.current.onProgress(a, dur);
+                        return;
+                      }
                       setVideoCurrentSec(cur);
                       if (dur > 0) setVideoDurationSec(dur);
                       callbacksRef.current.onProgress(cur, dur);
@@ -908,7 +922,7 @@ export const StreamPlayerHost = forwardRef<StreamPlayerHandle, StreamPlayerHostP
 
                 {/* Docked Studio HTML5 Video Transport Controls */}
                 <div className="border-t border-[#F3EFE8]/[0.08] bg-[#141311] px-3 py-2.5 sm:px-4 space-y-2">
-                  {/* Scrub Bar */}
+                  {/* Scrub Bar with A-B Loop Highlight */}
                   <div
                     role="slider"
                     tabIndex={0}
@@ -923,10 +937,19 @@ export const StreamPlayerHost = forwardRef<StreamPlayerHandle, StreamPlayerHostP
                       htmlVideoRef.current.currentTime = frac * videoDurationSec;
                       setVideoCurrentSec(frac * videoDurationSec);
                     }}
-                    className="h-2 w-full rounded-full bg-[#262420] cursor-pointer overflow-hidden"
+                    className="relative h-2 w-full rounded-full bg-[#262420] cursor-pointer overflow-hidden"
                   >
+                    {videoDurationSec > 0 && videoPointA !== null && videoPointB !== null && videoPointB > videoPointA && (
+                      <div
+                        className="absolute inset-y-0 bg-[#E59A3C]/35"
+                        style={{
+                          left: `${(videoPointA / videoDurationSec) * 100}%`,
+                          width: `${((videoPointB - videoPointA) / videoDurationSec) * 100}%`,
+                        }}
+                      />
+                    )}
                     <div
-                      className="h-full bg-[#E59A3C] transition-[width] duration-100"
+                      className="relative h-full bg-[#E59A3C] transition-[width] duration-100"
                       style={{ width: `${videoPct}%` }}
                     />
                   </div>
@@ -971,7 +994,59 @@ export const StreamPlayerHost = forwardRef<StreamPlayerHandle, StreamPlayerHostP
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const t = htmlVideoRef.current?.currentTime ?? videoCurrentSec;
+                          setVideoPointA(t);
+                          if (videoPointB !== null && videoPointB <= t + 0.3) {
+                            setVideoPointB(null);
+                          }
+                        }}
+                        title="Set video loop point A"
+                        className={`h-9 rounded-lg border px-2 font-mono text-[11px] tabular-nums whitespace-nowrap cursor-pointer ${
+                          videoPointA !== null
+                            ? "border-[#E59A3C]/65 bg-[#E59A3C]/18 text-[#F0AE52]"
+                            : "border-[#F3EFE8]/[0.1] bg-[#1D1B19] text-[#9A9286] hover:text-[#F3EFE8]"
+                        }`}
+                      >
+                        {videoPointA !== null ? `A ${formatTimecode(videoPointA)}` : "Set A"}
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={videoPointA === null}
+                        onClick={() => {
+                          const t = htmlVideoRef.current?.currentTime ?? videoCurrentSec;
+                          if (videoPointA !== null && t > videoPointA + 0.3) {
+                            setVideoPointB(t);
+                          }
+                        }}
+                        title="Set video loop point B"
+                        className={`h-9 rounded-lg border px-2 font-mono text-[11px] tabular-nums whitespace-nowrap disabled:opacity-40 cursor-pointer ${
+                          videoPointB !== null
+                            ? "border-[#E59A3C]/65 bg-[#E59A3C]/18 text-[#F0AE52]"
+                            : "border-[#F3EFE8]/[0.1] bg-[#1D1B19] text-[#9A9286] hover:text-[#F3EFE8]"
+                        }`}
+                      >
+                        {videoPointB !== null ? `B ${formatTimecode(videoPointB)}` : "Set B"}
+                      </button>
+
+                      {(videoPointA !== null || videoPointB !== null) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setVideoPointA(null);
+                            setVideoPointB(null);
+                          }}
+                          aria-label="Clear video A-B loop"
+                          className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#F3EFE8]/[0.1] bg-[#1D1B19] text-[#9A9286] hover:text-[#F3EFE8] cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         onClick={() => setVideoLoop((v) => !v)}

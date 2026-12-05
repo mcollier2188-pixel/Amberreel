@@ -7,17 +7,19 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // Reusable Hardened Primitives
+    // Reusable Hardened Primitives — Private Single-Owner Lock
     function isSignedIn() {
       return request.auth != null;
     }
 
-    function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+    function isPrivateOwnerAccount() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'mcollier2188@gmail.com';
     }
 
     function isVerifiedOwner(userId) {
-      return isVerifiedUser() && request.auth.uid == userId;
+      return isPrivateOwnerAccount() && request.auth.uid == userId;
     }
 
     function isValidId(id) {
@@ -55,6 +57,12 @@ service cloud.firestore {
         'pomodoroFocusMin',
         'pomodoroShortMin',
         'pomodoroLongMin',
+        'currentStreakDays',
+        'longestStreakDays',
+        'lastFocusDate',
+        'todayFocusDate',
+        'todayFocusMinutes',
+        'totalFocusMinutes',
         'createdAt',
         'updatedAt'
       ])
@@ -76,6 +84,12 @@ service cloud.firestore {
       && data.pomodoroLongMin is int
       && data.pomodoroLongMin >= 1
       && data.pomodoroLongMin <= 90
+      && (!('currentStreakDays' in data) || (data.currentStreakDays is int && data.currentStreakDays >= 0 && data.currentStreakDays <= 10000))
+      && (!('longestStreakDays' in data) || (data.longestStreakDays is int && data.longestStreakDays >= 0 && data.longestStreakDays <= 10000))
+      && (!('lastFocusDate' in data) || (data.lastFocusDate is string && data.lastFocusDate.size() <= 16))
+      && (!('todayFocusDate' in data) || (data.todayFocusDate is string && data.todayFocusDate.size() <= 16))
+      && (!('todayFocusMinutes' in data) || (data.todayFocusMinutes is int && data.todayFocusMinutes >= 0 && data.todayFocusMinutes <= 1440))
+      && (!('totalFocusMinutes' in data) || (data.totalFocusMinutes is int && data.totalFocusMinutes >= 0 && data.totalFocusMinutes <= 10000000))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -259,6 +273,36 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidFocusTask(data, userId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'title',
+        'completed',
+        'activeForSession',
+        'completedPomodoros',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'title',
+        'completed',
+        'activeForSession',
+        'completedPomodoros',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == request.auth.uid
+      && data.ownerId == userId
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+      && data.completed is bool
+      && data.activeForSession is bool
+      && data.completedPomodoros is int && data.completedPomodoros >= 0 && data.completedPomodoros <= 500
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
     // Collection 1: User Studio Profiles
     match /users/{userId} {
       allow get: if isVerifiedOwner(userId) && isValidId(userId);
@@ -283,6 +327,12 @@ service cloud.firestore {
             'pomodoroFocusMin',
             'pomodoroShortMin',
             'pomodoroLongMin',
+            'currentStreakDays',
+            'longestStreakDays',
+            'lastFocusDate',
+            'todayFocusDate',
+            'todayFocusMinutes',
+            'totalFocusMinutes',
             'updatedAt'
           ])
         );
@@ -453,6 +503,48 @@ service cloud.firestore {
         allow delete: if isVerifiedOwner(userId)
           && isValidId(userId)
           && isValidId(itemId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      // Collection 5: Owner-Scoped Private Pomodoro Focus Tasks (Master Gate Enforced)
+      match /focusTasks/{taskId} {
+        allow get: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(taskId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isVerifiedOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(taskId)
+          && isValidFocusTask(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(taskId)
+          && isValidFocusTask(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'completed',
+              'activeForSession',
+              'completedPomodoros',
+              'updatedAt'
+            ])
+          );
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(taskId)
           && existing().ownerId == request.auth.uid;
       }
     }

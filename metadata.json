@@ -1,6 +1,6 @@
 {
   "name": "AmberReel",
   "description": "Analog soundtrack and lo-fi study beat studio powered by Lyria 3. Compose royalty-free 30-second loops or full-length tracks from mood, tempo, instrumentation, or scene photos, layered with ambient foley and a synced Pomodoro timer.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

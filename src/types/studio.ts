@@ -171,6 +171,68 @@ export interface SceneImageAttachment {
   caption?: string;
 }
 
+export type BinauralPresetId = "delta" | "theta" | "alpha" | "beta" | "gamma";
+
+export interface BinauralSettings {
+  enabled: boolean;
+  preset: BinauralPresetId;
+  carrierHz: number; // 140 - 440 Hz
+  beatHz: number; // 1 - 45 Hz
+  level: number; // 0 - 100
+}
+
+export interface FocusNoiseSettings {
+  pink: number; // 0 - 100
+  brown: number; // 0 - 100
+  white: number; // 0 - 100
+}
+
+export type VisualizerMode = "bars" | "scope" | "halo" | "off";
+
+export type JamPadId =
+  | "chord-1"
+  | "chord-2"
+  | "chord-3"
+  | "chord-4"
+  | "kick"
+  | "snare"
+  | "hat"
+  | "rim";
+
+export interface ABLoopState {
+  pointA: number | null;
+  pointB: number | null;
+}
+
+export interface CustomWallpaperRecord {
+  id: string;
+  name: string;
+  mimeType: string;
+  kind: "image" | "video";
+  blob: Blob;
+  createdAt: number;
+}
+
+export interface FocusTask {
+  id: string;
+  title: string;
+  completed: boolean;
+  activeForSession: boolean;
+  completedPomodoros: number;
+  createdAt: number;
+  updatedAt: number;
+  syncedToCloud?: boolean;
+}
+
+export interface FocusStreakStats {
+  currentStreakDays: number;
+  longestStreakDays: number;
+  lastFocusDate: string; // YYYY-MM-DD or ""
+  todayFocusDate: string; // YYYY-MM-DD
+  todayFocusMinutes: number;
+  totalFocusMinutes: number;
+}
+
 export interface MixerSettings {
   musicVolume: number; // 0-100
   rainLevel: number; // 0-100
@@ -179,6 +241,10 @@ export interface MixerSettings {
   fireplaceLevel: number; // 0-100
   nightWindLevel: number; // 0-100
   softKeysLevel: number; // 0-100
+  pinkNoiseLevel?: number; // 0-100
+  brownNoiseLevel?: number; // 0-100
+  whiteNoiseLevel?: number; // 0-100
+  binaural?: BinauralSettings;
   playbackRate: number; // 0.75 - 1.25
   preservePitch: boolean;
   isLooping: boolean;

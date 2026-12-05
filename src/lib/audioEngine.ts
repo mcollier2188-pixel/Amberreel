@@ -1,5 +1,5 @@
 import { DEFAULT_MASTERING_FX, REVERB_SPACES } from "../data/studioPresets";
-import type { MasteringFxState, MixerSettings, ReverbSpaceId } from "../types/studio";
+import type { JamPadId, MasteringFxState, MixerSettings, ReverbSpaceId } from "../types/studio";
 
 export interface TrimExportConfig {
   trimStartSec: number;
@@ -324,6 +324,67 @@ function buildSoftKeysBuffer(ctx: BaseAudioContext, seconds = 8): AudioBuffer {
   return buffer;
 }
 
+function buildPinkNoiseBuffer(ctx: BaseAudioContext, seconds = 8): AudioBuffer {
+  const sampleRate = ctx.sampleRate;
+  const length = Math.floor(sampleRate * seconds);
+  const buffer = ctx.createBuffer(2, length, sampleRate);
+
+  for (let ch = 0; ch < 2; ch++) {
+    const out = buffer.getChannelData(ch);
+    let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+    for (let i = 0; i < length; i++) {
+      const white = Math.random() * 2 - 1;
+      b0 = 0.99886 * b0 + white * 0.0555179;
+      b1 = 0.99332 * b1 + white * 0.0750759;
+      b2 = 0.969 * b2 + white * 0.153852;
+      b3 = 0.8665 * b3 + white * 0.3104856;
+      b4 = 0.55 * b4 + white * 0.5329522;
+      b5 = -0.7616 * b5 - white * 0.016898;
+      const pink = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.055;
+      b6 = white * 0.115926;
+      out[i] = Math.max(-0.95, Math.min(0.95, pink));
+    }
+    createSeamlessFade(out, Math.floor(sampleRate * 0.25));
+  }
+  return buffer;
+}
+
+function buildBrownNoiseBuffer(ctx: BaseAudioContext, seconds = 8): AudioBuffer {
+  const sampleRate = ctx.sampleRate;
+  const length = Math.floor(sampleRate * seconds);
+  const buffer = ctx.createBuffer(2, length, sampleRate);
+
+  for (let ch = 0; ch < 2; ch++) {
+    const out = buffer.getChannelData(ch);
+    let lastOut = 0;
+    for (let i = 0; i < length; i++) {
+      const white = Math.random() * 2 - 1;
+      lastOut = (lastOut + 0.02 * white) / 1.02;
+      out[i] = Math.max(-0.95, Math.min(0.95, lastOut * 2.8));
+    }
+    createSeamlessFade(out, Math.floor(sampleRate * 0.3));
+  }
+  return buffer;
+}
+
+function buildWhiteNoiseBuffer(ctx: BaseAudioContext, seconds = 6): AudioBuffer {
+  const sampleRate = ctx.sampleRate;
+  const length = Math.floor(sampleRate * seconds);
+  const buffer = ctx.createBuffer(2, length, sampleRate);
+
+  for (let ch = 0; ch < 2; ch++) {
+    const out = buffer.getChannelData(ch);
+    let lp = 0;
+    for (let i = 0; i < length; i++) {
+      const white = Math.random() * 2 - 1;
+      lp = lp * 0.55 + white * 0.45;
+      out[i] = lp * 0.22;
+    }
+    createSeamlessFade(out, Math.floor(sampleRate * 0.2));
+  }
+  return buffer;
+}
+
 function encodeStereoWav(audioBuffer: AudioBuffer): Blob {
   const numChannels = Math.min(2, audioBuffer.numberOfChannels);
   const sampleRate = audioBuffer.sampleRate;
@@ -494,13 +555,21 @@ export class StudioAudioEngine {
   private reverbWet: GainNode | null = null;
   private lastReverbSpace: ReverbSpaceId = "room";
 
-  // 6 Foley GainNodes
+  // 6 Foley GainNodes + 3 Colored Focus Noise GainNodes
   private rainGain: GainNode | null = null;
   private vinylGain: GainNode | null = null;
   private cafeGain: GainNode | null = null;
   private fireGain: GainNode | null = null;
   private windGain: GainNode | null = null;
   private keysGain: GainNode | null = null;
+  private pinkGain: GainNode | null = null;
+  private brownGain: GainNode | null = null;
+  private whiteGain: GainNode | null = null;
+
+  // True Stereo Binaural Beats Stage
+  private binauralOscL: OscillatorNode | null = null;
+  private binauralOscR: OscillatorNode | null = null;
+  private binauralGain: GainNode | null = null;
 
   private analyser: AnalyserNode | null = null;
   private analyserL: AnalyserNode | null = null;
@@ -574,8 +643,8 @@ export class StudioAudioEngine {
       this.safetyLimiter.release.value = 0.12;
 
       this.analyser = this.ctx.createAnalyser();
-      this.analyser.fftSize = 256;
-      this.analyser.smoothingTimeConstant = 0.82;
+      this.analyser.fftSize = 512;
+      this.analyser.smoothingTimeConstant = 0.8;
 
       // True stereo L/R metering analysers for analog VU needles
       const meterSplitter = this.ctx.createChannelSplitter(2);
@@ -731,6 +800,43 @@ export class StudioAudioEngine {
       this.keysGain = this.ctx.createGain();
       this.keysGain.gain.value = 0;
       this.keysGain.connect(this.masterGain);
+
+      // 3 Colored Focus Noise channels (Pink, Brown, Soft White)
+      this.pinkGain = this.ctx.createGain();
+      this.pinkGain.gain.value = 0;
+      this.pinkGain.connect(this.masterGain);
+
+      this.brownGain = this.ctx.createGain();
+      this.brownGain.gain.value = 0;
+      this.brownGain.connect(this.masterGain);
+
+      this.whiteGain = this.ctx.createGain();
+      this.whiteGain.gain.value = 0;
+      this.whiteGain.connect(this.masterGain);
+
+      // Stereo Binaural Beat Generator (hard-panned L/R sine oscillators directly to master bus)
+      this.binauralGain = this.ctx.createGain();
+      this.binauralGain.gain.value = 0;
+      this.binauralGain.connect(this.masterGain);
+
+      const panL = this.ctx.createStereoPanner();
+      panL.pan.value = -1;
+      const panR = this.ctx.createStereoPanner();
+      panR.pan.value = 1;
+
+      this.binauralOscL = this.ctx.createOscillator();
+      this.binauralOscL.type = "sine";
+      this.binauralOscL.frequency.value = 216;
+      this.binauralOscL.connect(panL);
+      panL.connect(this.binauralGain);
+      this.binauralOscL.start();
+
+      this.binauralOscR = this.ctx.createOscillator();
+      this.binauralOscR.type = "sine";
+      this.binauralOscR.frequency.value = 226;
+      this.binauralOscR.connect(panR);
+      panR.connect(this.binauralGain);
+      this.binauralOscR.start();
     }
 
     if (this.deckAEl && !this.deckASource && this.deckAGain) {
@@ -857,6 +963,42 @@ export class StudioAudioEngine {
     keysSource.connect(keysLp);
     keysLp.connect(this.keysGain);
     keysSource.start();
+
+    if (this.pinkGain) {
+      const pinkSource = this.ctx.createBufferSource();
+      pinkSource.buffer = buildPinkNoiseBuffer(this.ctx, 8);
+      pinkSource.loop = true;
+      const pinkLp = this.ctx.createBiquadFilter();
+      pinkLp.type = "lowpass";
+      pinkLp.frequency.value = 4600;
+      pinkSource.connect(pinkLp);
+      pinkLp.connect(this.pinkGain);
+      pinkSource.start();
+    }
+
+    if (this.brownGain) {
+      const brownSource = this.ctx.createBufferSource();
+      brownSource.buffer = buildBrownNoiseBuffer(this.ctx, 8);
+      brownSource.loop = true;
+      const brownLp = this.ctx.createBiquadFilter();
+      brownLp.type = "lowpass";
+      brownLp.frequency.value = 980;
+      brownSource.connect(brownLp);
+      brownLp.connect(this.brownGain);
+      brownSource.start();
+    }
+
+    if (this.whiteGain) {
+      const whiteSource = this.ctx.createBufferSource();
+      whiteSource.buffer = buildWhiteNoiseBuffer(this.ctx, 6);
+      whiteSource.loop = true;
+      const whiteLp = this.ctx.createBiquadFilter();
+      whiteLp.type = "lowpass";
+      whiteLp.frequency.value = 6200;
+      whiteSource.connect(whiteLp);
+      whiteLp.connect(this.whiteGain);
+      whiteSource.start();
+    }
   }
 
   public applyDeckElementProps(el: HTMLAudioElement, settings: MixerSettings): void {
@@ -880,9 +1022,13 @@ export class StudioAudioEngine {
       settings.cafeLevel > 0 ||
       settings.fireplaceLevel > 0 ||
       settings.nightWindLevel > 0 ||
-      settings.softKeysLevel > 0;
+      settings.softKeysLevel > 0 ||
+      (settings.pinkNoiseLevel ?? 0) > 0 ||
+      (settings.brownNoiseLevel ?? 0) > 0 ||
+      (settings.whiteNoiseLevel ?? 0) > 0;
+    const binauralOn = Boolean(settings.binaural?.enabled && (settings.binaural?.level ?? 0) > 0);
 
-    if (foleyActive && hasAnyFoley) {
+    if ((foleyActive && hasAnyFoley) || binauralOn) {
       this.ensureContext();
     }
 
@@ -987,13 +1133,35 @@ export class StudioAudioEngine {
     this.masterGain.gain.setTargetAtTime(settings.isMuted ? 0 : 1, now, 0.03);
     this.musicGain.gain.setTargetAtTime(settings.musicVolume / 100, now, 0.03);
 
-    // 6 Foley Channels
+    // 6 Foley Channels + 3 Colored Focus Noise Channels
     this.rainGain.gain.setTargetAtTime(foleyActive ? (settings.rainLevel / 100) * 0.52 : 0, now, 0.05);
     this.vinylGain.gain.setTargetAtTime(foleyActive ? (settings.vinylLevel / 100) * 0.42 : 0, now, 0.05);
     this.cafeGain.gain.setTargetAtTime(foleyActive ? (settings.cafeLevel / 100) * 0.45 : 0, now, 0.05);
     this.fireGain.gain.setTargetAtTime(foleyActive ? (settings.fireplaceLevel / 100) * 0.48 : 0, now, 0.05);
     this.windGain.gain.setTargetAtTime(foleyActive ? (settings.nightWindLevel / 100) * 0.45 : 0, now, 0.05);
     this.keysGain.gain.setTargetAtTime(foleyActive ? (settings.softKeysLevel / 100) * 0.42 : 0, now, 0.05);
+
+    if (this.pinkGain) {
+      this.pinkGain.gain.setTargetAtTime(foleyActive ? ((settings.pinkNoiseLevel ?? 0) / 100) * 0.46 : 0, now, 0.05);
+    }
+    if (this.brownGain) {
+      this.brownGain.gain.setTargetAtTime(foleyActive ? ((settings.brownNoiseLevel ?? 0) / 100) * 0.52 : 0, now, 0.05);
+    }
+    if (this.whiteGain) {
+      this.whiteGain.gain.setTargetAtTime(foleyActive ? ((settings.whiteNoiseLevel ?? 0) / 100) * 0.36 : 0, now, 0.05);
+    }
+
+    // Stereo Binaural Beats (runs independently of foleyActive when enabled)
+    if (this.binauralGain && this.binauralOscL && this.binauralOscR) {
+      const bin = settings.binaural;
+      const active = Boolean(bin?.enabled);
+      const carrier = Math.max(120, Math.min(480, bin?.carrierHz ?? 216));
+      const beat = Math.max(1, Math.min(45, bin?.beatHz ?? 10));
+      const level = Math.max(0, Math.min(100, bin?.level ?? 35));
+      this.binauralOscL.frequency.setTargetAtTime(carrier, now, 0.06);
+      this.binauralOscR.frequency.setTargetAtTime(carrier + beat, now, 0.06);
+      this.binauralGain.gain.setTargetAtTime(active ? (level / 100) * 0.2 : 0, now, 0.08);
+    }
   }
 
   public resetDecksToActive(deck: "A" | "B" = "A"): void {
@@ -1062,6 +1230,155 @@ export class StudioAudioEngine {
 
   public getAnalyser(): AnalyserNode | null {
     return this.analyser;
+  }
+
+  public getFrequencyData(target: Uint8Array<ArrayBuffer>): boolean {
+    if (!this.analyser) return false;
+    this.analyser.getByteFrequencyData(target);
+    return true;
+  }
+
+  public getWaveformData(target: Uint8Array<ArrayBuffer>): boolean {
+    if (!this.analyser) return false;
+    this.analyser.getByteTimeDomainData(target);
+    return true;
+  }
+
+  public triggerJamPad(padId: JamPadId, padVolume = 80): void {
+    const ctx = this.ensureContext();
+    const targetNode = this.eqLow ?? this.masterGain ?? ctx.destination;
+    const now = ctx.currentTime;
+    const vol = Math.max(0.05, Math.min(1.2, padVolume / 100));
+
+    if (padId === "kick") {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(148, now);
+      osc.frequency.exponentialRampToValueAtTime(44, now + 0.14);
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.88 * vol, now + 0.005);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
+      osc.connect(gain);
+      gain.connect(targetNode);
+      osc.start(now);
+      osc.stop(now + 0.36);
+      return;
+    }
+
+    if (padId === "snare") {
+      // Dusty lo-fi snare: bandpassed noise + woody 190Hz body
+      const noiseLen = Math.floor(ctx.sampleRate * 0.22);
+      const noiseBuf = ctx.createBuffer(1, noiseLen, ctx.sampleRate);
+      const ch = noiseBuf.getChannelData(0);
+      for (let i = 0; i < noiseLen; i++) ch[i] = Math.random() * 2 - 1;
+
+      const src = ctx.createBufferSource();
+      src.buffer = noiseBuf;
+      const bp = ctx.createBiquadFilter();
+      bp.type = "bandpass";
+      bp.frequency.value = 1850;
+      bp.Q.value = 0.85;
+      const nGain = ctx.createGain();
+      nGain.gain.setValueAtTime(0.55 * vol, now);
+      nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.19);
+      src.connect(bp);
+      bp.connect(nGain);
+      nGain.connect(targetNode);
+      src.start(now);
+      src.stop(now + 0.21);
+
+      const body = ctx.createOscillator();
+      const bGain = ctx.createGain();
+      body.type = "triangle";
+      body.frequency.setValueAtTime(210, now);
+      body.frequency.exponentialRampToValueAtTime(125, now + 0.09);
+      bGain.gain.setValueAtTime(0.45 * vol, now);
+      bGain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+      body.connect(bGain);
+      bGain.connect(targetNode);
+      body.start(now);
+      body.stop(now + 0.12);
+      return;
+    }
+
+    if (padId === "hat") {
+      const noiseLen = Math.floor(ctx.sampleRate * 0.09);
+      const noiseBuf = ctx.createBuffer(1, noiseLen, ctx.sampleRate);
+      const ch = noiseBuf.getChannelData(0);
+      for (let i = 0; i < noiseLen; i++) ch[i] = Math.random() * 2 - 1;
+      const src = ctx.createBufferSource();
+      src.buffer = noiseBuf;
+      const hp = ctx.createBiquadFilter();
+      hp.type = "highpass";
+      hp.frequency.value = 6200;
+      const lp = ctx.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.value = 11500;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.32 * vol, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+      src.connect(hp);
+      hp.connect(lp);
+      lp.connect(g);
+      g.connect(targetNode);
+      src.start(now);
+      src.stop(now + 0.085);
+      return;
+    }
+
+    if (padId === "rim") {
+      const osc = ctx.createOscillator();
+      const bp = ctx.createBiquadFilter();
+      const g = ctx.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(640, now);
+      osc.frequency.exponentialRampToValueAtTime(360, now + 0.045);
+      bp.type = "bandpass";
+      bp.frequency.value = 1250;
+      bp.Q.value = 2.4;
+      g.gain.setValueAtTime(0.65 * vol, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+      osc.connect(bp);
+      bp.connect(g);
+      g.connect(targetNode);
+      osc.start(now);
+      osc.stop(now + 0.07);
+      return;
+    }
+
+    // Warm Jazz-Hop Rhodes Chord Stabs
+    const chordMap: Record<"chord-1" | "chord-2" | "chord-3" | "chord-4", number[]> = {
+      "chord-1": [146.83, 220.0, 261.63, 329.63, 392.0], // Dm9
+      "chord-2": [196.0, 246.94, 329.63, 349.23, 440.0], // G13
+      "chord-3": [130.81, 196.0, 246.94, 293.66, 329.63], // Cmaj9
+      "chord-4": [220.0, 261.63, 329.63, 392.0, 493.88], // Am9
+    };
+
+    const notes = chordMap[padId];
+    const lp = ctx.createBiquadFilter();
+    lp.type = "lowpass";
+    lp.frequency.setValueAtTime(2100, now);
+    lp.frequency.exponentialRampToValueAtTime(780, now + 1.15);
+    const chordBus = ctx.createGain();
+    chordBus.gain.setValueAtTime(0.001, now);
+    chordBus.gain.linearRampToValueAtTime(0.32 * vol, now + 0.018);
+    chordBus.gain.exponentialRampToValueAtTime(0.001, now + 1.35);
+    lp.connect(chordBus);
+    chordBus.connect(targetNode);
+
+    notes.forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      osc.type = i === 0 ? "sine" : "triangle";
+      osc.frequency.setValueAtTime(freq, now);
+      osc.detune.setValueAtTime((i % 2 === 0 ? -4 : 4) + i * 0.7, now);
+      const voiceGain = ctx.createGain();
+      voiceGain.gain.value = i === 0 ? 0.34 : 0.2;
+      osc.connect(voiceGain);
+      voiceGain.connect(lp);
+      osc.start(now + i * 0.012);
+      osc.stop(now + 1.4);
+    });
   }
 
   public getStereoLevels(): { leftDb: number; rightDb: number; leftPeak: number; rightPeak: number } {
@@ -1341,6 +1658,9 @@ export class StudioAudioEngine {
     addOfflineFoley(settings.fireplaceLevel, 0.48, (c) => buildFireplaceBuffer(c, 8), 3400);
     addOfflineFoley(settings.nightWindLevel, 0.45, (c) => buildNightWindBuffer(c, 10), 2600);
     addOfflineFoley(settings.softKeysLevel, 0.42, (c) => buildSoftKeysBuffer(c, 8), 2400);
+    addOfflineFoley(settings.pinkNoiseLevel ?? 0, 0.46, (c) => buildPinkNoiseBuffer(c, 8), 4600);
+    addOfflineFoley(settings.brownNoiseLevel ?? 0, 0.52, (c) => buildBrownNoiseBuffer(c, 8), 980);
+    addOfflineFoley(settings.whiteNoiseLevel ?? 0, 0.36, (c) => buildWhiteNoiseBuffer(c, 6), 6200);
 
     const rendered = await offline.startRendering();
     return encodeStereoWav(rendered);

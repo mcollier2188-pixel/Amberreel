@@ -1,3 +1,4 @@
+import { getFirebaseAuthHeaders } from "./firebase";
 import type {
   DailymotionSearchResult,
   SpotifyConnectionStatus,
@@ -18,16 +19,18 @@ export function getSpotifySessionToken(): string | null {
   return inMemorySpotifySessionToken;
 }
 
-function spotifyAuthHeaders(): HeadersInit {
+async function combinedSpotifyHeaders(): Promise<Record<string, string>> {
+  const firebaseHeaders = await getFirebaseAuthHeaders();
   return inMemorySpotifySessionToken
-    ? { Authorization: `Bearer ${inMemorySpotifySessionToken}` }
-    : {};
+    ? { ...firebaseHeaders, Authorization: `Bearer ${inMemorySpotifySessionToken}` }
+    : firebaseHeaders;
 }
 
 export async function resolveStreamUrl(url: string): Promise<StreamItem> {
+  const authHeaders = await getFirebaseAuthHeaders();
   const res = await fetch("/api/streams/resolve", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...authHeaders },
     body: JSON.stringify({ url }),
   });
   const data = (await res.json()) as Partial<StreamItem> & { error?: string };
@@ -52,7 +55,8 @@ export async function resolveStreamUrl(url: string): Promise<StreamItem> {
 }
 
 export async function fetchYouTubeStatus(): Promise<{ configured: boolean }> {
-  const res = await fetch("/api/youtube/status");
+  const authHeaders = await getFirebaseAuthHeaders();
+  const res = await fetch("/api/youtube/status", { headers: authHeaders });
   if (!res.ok) return { configured: false };
   return (await res.json()) as { configured: boolean };
 }
@@ -61,8 +65,9 @@ export async function searchYouTubeMusic(
   query: string,
   type: "video" | "playlist" = "video"
 ): Promise<YouTubeSearchResult[]> {
+  const authHeaders = await getFirebaseAuthHeaders();
   const params = new URLSearchParams({ q: query, type });
-  const res = await fetch(`/api/youtube/search?${params.toString()}`);
+  const res = await fetch(`/api/youtube/search?${params.toString()}`, { headers: authHeaders });
   const data = (await res.json()) as { results?: YouTubeSearchResult[]; error?: string };
   if (!res.ok) {
     throw new Error(data.error || "YouTube search failed.");
@@ -71,8 +76,9 @@ export async function searchYouTubeMusic(
 }
 
 export async function fetchYouTubePlaylistTracks(listId: string): Promise<YouTubeSearchResult[]> {
+  const authHeaders = await getFirebaseAuthHeaders();
   const params = new URLSearchParams({ listId });
-  const res = await fetch(`/api/youtube/playlist?${params.toString()}`);
+  const res = await fetch(`/api/youtube/playlist?${params.toString()}`, { headers: authHeaders });
   const data = (await res.json()) as { items?: YouTubeSearchResult[]; error?: string };
   if (!res.ok) {
     throw new Error(data.error || "Could not load YouTube playlist tracks.");
@@ -84,8 +90,9 @@ export async function searchDailymotionVideos(
   query: string,
   limit = 10
 ): Promise<DailymotionSearchResult[]> {
+  const authHeaders = await getFirebaseAuthHeaders();
   const params = new URLSearchParams({ q: query, limit: String(limit) });
-  const res = await fetch(`/api/dailymotion/search?${params.toString()}`);
+  const res = await fetch(`/api/dailymotion/search?${params.toString()}`, { headers: authHeaders });
   const data = (await res.json()) as { results?: DailymotionSearchResult[]; error?: string };
   if (!res.ok) {
     throw new Error(data.error || "Dailymotion search failed.");
@@ -94,8 +101,9 @@ export async function searchDailymotionVideos(
 }
 
 export async function fetchSpotifyStatus(): Promise<SpotifyConnectionStatus> {
+  const headers = await combinedSpotifyHeaders();
   const res = await fetch("/api/spotify/status", {
-    headers: spotifyAuthHeaders(),
+    headers,
     credentials: "include",
   });
   if (!res.ok) {
@@ -105,7 +113,8 @@ export async function fetchSpotifyStatus(): Promise<SpotifyConnectionStatus> {
 }
 
 export async function fetchSpotifyAuthUrl(): Promise<{ url: string; redirectUri: string }> {
-  const res = await fetch("/api/spotify/auth-url");
+  const authHeaders = await getFirebaseAuthHeaders();
+  const res = await fetch("/api/spotify/auth-url", { headers: authHeaders });
   const data = (await res.json()) as { url?: string; redirectUri?: string; error?: string };
   if (!res.ok || !data.url) {
     throw new Error(data.error || "Could not start Spotify OAuth.");
@@ -114,8 +123,9 @@ export async function fetchSpotifyAuthUrl(): Promise<{ url: string; redirectUri:
 }
 
 export async function fetchSpotifyAccessToken(): Promise<{ accessToken: string; product: string }> {
+  const headers = await combinedSpotifyHeaders();
   const res = await fetch("/api/spotify/token", {
-    headers: spotifyAuthHeaders(),
+    headers,
     credentials: "include",
   });
   const data = (await res.json()) as { accessToken?: string; product?: string; error?: string };
@@ -126,8 +136,9 @@ export async function fetchSpotifyAccessToken(): Promise<{ accessToken: string; 
 }
 
 export async function fetchSpotifyPlaylists(): Promise<SpotifyPlaylistSummary[]> {
+  const headers = await combinedSpotifyHeaders();
   const res = await fetch("/api/spotify/playlists", {
-    headers: spotifyAuthHeaders(),
+    headers,
     credentials: "include",
   });
   const data = (await res.json()) as { playlists?: SpotifyPlaylistSummary[]; error?: string };
@@ -138,8 +149,9 @@ export async function fetchSpotifyPlaylists(): Promise<SpotifyPlaylistSummary[]>
 }
 
 export async function fetchSpotifyPlaylistTracks(playlistId: string): Promise<SpotifyTrackItem[]> {
+  const headers = await combinedSpotifyHeaders();
   const res = await fetch(`/api/spotify/playlists/${encodeURIComponent(playlistId)}/tracks`, {
-    headers: spotifyAuthHeaders(),
+    headers,
     credentials: "include",
   });
   const data = (await res.json()) as { tracks?: SpotifyTrackItem[]; error?: string };
@@ -150,12 +162,16 @@ export async function fetchSpotifyPlaylistTracks(playlistId: string): Promise<Sp
 }
 
 export async function disconnectSpotifyAccount(): Promise<void> {
-  await fetch("/api/spotify/disconnect", {
-    method: "POST",
-    headers: spotifyAuthHeaders(),
-    credentials: "include",
-  });
-  inMemorySpotifySessionToken = null;
+  try {
+    const headers = await combinedSpotifyHeaders();
+    await fetch("/api/spotify/disconnect", {
+      method: "POST",
+      headers,
+      credentials: "include",
+    });
+  } finally {
+    inMemorySpotifySessionToken = null;
+  }
 }
 
 export async function startSpotifyDevicePlayback(

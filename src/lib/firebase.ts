@@ -19,7 +19,15 @@ import {
 } from "firebase/firestore";
 import firebaseConfig from "../../firebase-applet-config.json";
 import { DEFAULT_MASTERING_FX } from "../data/studioPresets";
-import type { PomodoroDurations, StreamItem, StudioTrack, StudyPlaylist } from "../types/studio";
+import type {
+  FocusStreakStats,
+  FocusTask,
+  PomodoroDurations,
+  StreamItem,
+  StudioTrack,
+  StudyPlaylist,
+} from "../types/studio";
+import { getLocalDateStamp } from "./trackDb";
 
 const app = initializeApp(firebaseConfig);
 const firestoreDatabaseId =
@@ -28,12 +36,29 @@ const firestoreDatabaseId =
 export const db = getFirestore(app, firestoreDatabaseId);
 export const auth = getAuth(app);
 
+export const PRIVATE_OWNER_EMAIL = "mcollier2188@gmail.com";
+
+export function isAuthorizedOwner(user: User | null): boolean {
+  if (!user || !user.email || !user.emailVerified) return false;
+  return user.email.trim().toLowerCase() === PRIVATE_OWNER_EMAIL;
+}
+
+export async function getFirebaseAuthHeaders(): Promise<Record<string, string>> {
+  const current = auth.currentUser;
+  if (!current || !isAuthorizedOwner(current)) {
+    throw new Error("Please sign in with your authorized Google account to use this private studio.");
+  }
+  const idToken = await current.getIdToken();
+  return { "X-Firebase-Auth": idToken };
+}
+
 export const WORKSPACE_SCOPES = [
   "https://www.googleapis.com/auth/drive.file",
   "https://www.googleapis.com/auth/drive.metadata.readonly",
 ];
 
 const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: "select_account" });
 WORKSPACE_SCOPES.forEach((scope) => googleProvider.addScope(scope));
 
 // In-memory only OAuth access token cache (never persisted to localStorage/sessionStorage)
@@ -142,14 +167,49 @@ function sanitizeId(id: string): string {
 export async function ensureCloudUserProfile(
   user: User,
   durations: PomodoroDurations,
-  completedSessions: number
-): Promise<{ durations: PomodoroDurations; completedSessions: number }> {
+  completedSessions: number,
+  localStreaks?: FocusStreakStats
+): Promise<{ durations: PomodoroDurations; completedSessions: number; streakStats: FocusStreakStats }> {
   const path = `users/${user.uid}`;
   const ref = doc(db, "users", user.uid);
+  const today = getLocalDateStamp();
+  const baseStreaks: FocusStreakStats = localStreaks ?? {
+    currentStreakDays: 0,
+    longestStreakDays: 0,
+    lastFocusDate: "",
+    todayFocusDate: today,
+    todayFocusMinutes: 0,
+    totalFocusMinutes: 0,
+  };
   try {
     const snap = await getDoc(ref);
     if (snap.exists()) {
       const data = snap.data();
+      const cloudTodaySame = String(data.todayFocusDate || "") === today;
+      const mergedStreaks: FocusStreakStats = {
+        currentStreakDays: Math.max(
+          baseStreaks.currentStreakDays,
+          Math.round(clampNum(data.currentStreakDays, 0, 10000, 0))
+        ),
+        longestStreakDays: Math.max(
+          baseStreaks.longestStreakDays,
+          Math.round(clampNum(data.longestStreakDays, 0, 10000, 0))
+        ),
+        lastFocusDate: clampString(
+          String(data.lastFocusDate || baseStreaks.lastFocusDate || ""),
+          16,
+          ""
+        ),
+        todayFocusDate: today,
+        todayFocusMinutes: Math.max(
+          baseStreaks.todayFocusDate === today ? baseStreaks.todayFocusMinutes : 0,
+          cloudTodaySame ? Math.round(clampNum(data.todayFocusMinutes, 0, 1440, 0)) : 0
+        ),
+        totalFocusMinutes: Math.max(
+          baseStreaks.totalFocusMinutes,
+          Math.round(clampNum(data.totalFocusMinutes, 0, 10000000, 0))
+        ),
+      };
       return {
         durations: {
           focus: clampNum(data.pomodoroFocusMin, 1, 90, durations.focus),
@@ -160,6 +220,7 @@ export async function ensureCloudUserProfile(
           completedSessions,
           Math.round(clampNum(data.completedFocusSessions, 0, 100000, 0))
         ),
+        streakStats: mergedStreaks,
       };
     }
 
@@ -170,10 +231,16 @@ export async function ensureCloudUserProfile(
       pomodoroFocusMin: Math.round(clampNum(durations.focus, 1, 90, 25)),
       pomodoroShortMin: Math.round(clampNum(durations.shortBreak, 1, 60, 5)),
       pomodoroLongMin: Math.round(clampNum(durations.longBreak, 1, 90, 15)),
+      currentStreakDays: Math.round(clampNum(baseStreaks.currentStreakDays, 0, 10000, 0)),
+      longestStreakDays: Math.round(clampNum(baseStreaks.longestStreakDays, 0, 10000, 0)),
+      lastFocusDate: clampString(baseStreaks.lastFocusDate, 16, ""),
+      todayFocusDate: today,
+      todayFocusMinutes: Math.round(clampNum(baseStreaks.todayFocusMinutes, 0, 1440, 0)),
+      totalFocusMinutes: Math.round(clampNum(baseStreaks.totalFocusMinutes, 0, 10000000, 0)),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    return { durations, completedSessions };
+    return { durations, completedSessions, streakStats: baseStreaks };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -183,18 +250,28 @@ export async function syncCloudProfileStats(
   uid: string,
   displayName: string,
   durations: PomodoroDurations,
-  completedSessions: number
+  completedSessions: number,
+  streakStats?: FocusStreakStats
 ): Promise<void> {
   const path = `users/${uid}`;
+  const payload: Record<string, unknown> = {
+    displayName: clampString(displayName || "AmberReel Creator", 80, "AmberReel Creator"),
+    completedFocusSessions: Math.round(clampNum(completedSessions, 0, 100000, 0)),
+    pomodoroFocusMin: Math.round(clampNum(durations.focus, 1, 90, 25)),
+    pomodoroShortMin: Math.round(clampNum(durations.shortBreak, 1, 60, 5)),
+    pomodoroLongMin: Math.round(clampNum(durations.longBreak, 1, 90, 15)),
+    updatedAt: serverTimestamp(),
+  };
+  if (streakStats) {
+    payload.currentStreakDays = Math.round(clampNum(streakStats.currentStreakDays, 0, 10000, 0));
+    payload.longestStreakDays = Math.round(clampNum(streakStats.longestStreakDays, 0, 10000, 0));
+    payload.lastFocusDate = clampString(streakStats.lastFocusDate, 16, "");
+    payload.todayFocusDate = clampString(streakStats.todayFocusDate || getLocalDateStamp(), 16, getLocalDateStamp());
+    payload.todayFocusMinutes = Math.round(clampNum(streakStats.todayFocusMinutes, 0, 1440, 0));
+    payload.totalFocusMinutes = Math.round(clampNum(streakStats.totalFocusMinutes, 0, 10000000, 0));
+  }
   try {
-    await updateDoc(doc(db, "users", uid), {
-      displayName: clampString(displayName || "AmberReel Creator", 80, "AmberReel Creator"),
-      completedFocusSessions: Math.round(clampNum(completedSessions, 0, 100000, 0)),
-      pomodoroFocusMin: Math.round(clampNum(durations.focus, 1, 90, 25)),
-      pomodoroShortMin: Math.round(clampNum(durations.shortBreak, 1, 60, 5)),
-      pomodoroLongMin: Math.round(clampNum(durations.longBreak, 1, 90, 15)),
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(doc(db, "users", uid), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -468,8 +545,19 @@ export async function syncStreamItemToCloud(uid: string, item: StreamItem): Prom
     } else {
       await setDoc(ref, {
         ownerId: uid,
-        source: ["youtube", "spotify", "soundcloud", "radio"].includes(item.source) ? item.source : "youtube",
-        kind: ["track", "playlist", "station"].includes(item.kind) ? item.kind : "track",
+        source: [
+          "youtube",
+          "spotify",
+          "soundcloud",
+          "radio",
+          "video",
+          "dailymotion",
+          "vimeo",
+          "peertube",
+        ].includes(item.source)
+          ? item.source
+          : "youtube",
+        kind: ["track", "playlist", "station", "video"].includes(item.kind) ? item.kind : "track",
         title: clampString(item.title, 140, "Saved Stream"),
         subtitle: clampString(item.subtitle, 140, ""),
         url: safeUrl,
@@ -515,10 +603,17 @@ export function subscribeToCloudStreamItems(
           data.source === "youtube" ||
           data.source === "spotify" ||
           data.source === "soundcloud" ||
-          data.source === "radio"
+          data.source === "radio" ||
+          data.source === "video" ||
+          data.source === "dailymotion" ||
+          data.source === "vimeo" ||
+          data.source === "peertube"
             ? data.source
             : "youtube";
-        const kind = data.kind === "playlist" || data.kind === "station" ? data.kind : "track";
+        const kind =
+          data.kind === "playlist" || data.kind === "station" || data.kind === "video"
+            ? data.kind
+            : "track";
         return {
           id: d.id,
           source,
@@ -536,6 +631,85 @@ export function subscribeToCloudStreamItems(
         };
       });
       onItems(items);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export async function syncFocusTaskToCloud(uid: string, task: FocusTask): Promise<void> {
+  const safeId = sanitizeId(task.id);
+  const path = `users/${uid}/focusTasks/${safeId}`;
+  const ref = doc(db, "users", uid, "focusTasks", safeId);
+
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        title: clampString(task.title, 140, "Focus Task"),
+        completed: Boolean(task.completed),
+        activeForSession: Boolean(task.activeForSession),
+        completedPomodoros: Math.round(clampNum(task.completedPomodoros, 0, 500, 0)),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        title: clampString(task.title, 140, "Focus Task"),
+        completed: Boolean(task.completed),
+        activeForSession: Boolean(task.activeForSession),
+        completedPomodoros: Math.round(clampNum(task.completedPomodoros, 0, 500, 0)),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteFocusTaskFromCloud(uid: string, taskId: string): Promise<void> {
+  const safeId = sanitizeId(taskId);
+  const path = `users/${uid}/focusTasks/${safeId}`;
+  try {
+    await deleteDoc(doc(db, "users", uid, "focusTasks", safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export function subscribeToCloudFocusTasks(
+  uid: string,
+  onTasks: (tasks: FocusTask[]) => void,
+  onError: (err: Error) => void
+): () => void {
+  const path = `users/${uid}/focusTasks`;
+  const q = query(collection(db, "users", uid, "focusTasks"), where("ownerId", "==", uid), limit(100));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: FocusTask[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        const createdMs = data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : Date.now();
+        const updatedMs = data.updatedAt instanceof Timestamp ? data.updatedAt.toMillis() : createdMs;
+        return {
+          id: d.id,
+          title: String(data.title || "Focus Task"),
+          completed: Boolean(data.completed),
+          activeForSession: Boolean(data.activeForSession),
+          completedPomodoros: Math.max(0, Math.round(Number(data.completedPomodoros) || 0)),
+          createdAt: createdMs,
+          updatedAt: updatedMs,
+          syncedToCloud: true,
+        };
+      });
+      onTasks(items);
     },
     (err) => {
       try {
