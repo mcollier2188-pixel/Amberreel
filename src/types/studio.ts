@@ -1,6 +1,101 @@
 export type TrackLengthMode = "clip" | "pro";
 
-export type StudioView = "studio" | "library" | "radio" | "focus";
+export type StudioView = "studio" | "library" | "radio" | "stream" | "focus";
+
+export type StreamSourceType =
+  | "youtube"
+  | "spotify"
+  | "soundcloud"
+  | "radio"
+  | "video"
+  | "dailymotion"
+  | "vimeo"
+  | "peertube";
+
+export type StreamItemKind = "track" | "playlist" | "station" | "video";
+
+export interface StreamItem {
+  id: string;
+  source: StreamSourceType;
+  kind: StreamItemKind;
+  title: string;
+  subtitle: string;
+  url: string;
+  externalId: string;
+  artworkUrl: string;
+  durationSeconds: number;
+  isFavorite: boolean;
+  isLocalFile?: boolean;
+  syncedToCloud?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DailymotionSearchResult {
+  id: string;
+  externalId: string;
+  title: string;
+  channelTitle: string;
+  durationSeconds: number;
+  artworkUrl: string;
+  url: string;
+  embedUrl: string;
+}
+
+export interface QueueEntry {
+  id: string;
+  source: "amberreel" | StreamSourceType;
+  kind: StreamItemKind;
+  title: string;
+  subtitle: string;
+  artworkUrl?: string;
+  trackId?: string;
+  streamItem?: StreamItem;
+  durationSeconds?: number;
+}
+
+export interface SpotifyConnectionStatus {
+  configured: boolean;
+  connected: boolean;
+  displayName?: string;
+  product?: string;
+  email?: string;
+  callbackUrlDev?: string;
+  callbackUrlShared?: string;
+}
+
+export interface SpotifyPlaylistSummary {
+  id: string;
+  name: string;
+  description: string;
+  ownerName: string;
+  trackCount: number;
+  artworkUrl: string;
+  externalUrl: string;
+  uri: string;
+}
+
+export interface SpotifyTrackItem {
+  id: string;
+  uri: string;
+  title: string;
+  artist: string;
+  album: string;
+  durationSeconds: number;
+  artworkUrl: string;
+  externalUrl: string;
+  previewUrl?: string | null;
+}
+
+export interface YouTubeSearchResult {
+  id: string;
+  kind: "track" | "playlist";
+  externalId: string;
+  title: string;
+  channelTitle: string;
+  artworkUrl: string;
+  url: string;
+}
 
 export type PomodoroPhase = "focus" | "shortBreak" | "longBreak";
 
@@ -88,6 +183,7 @@ export interface MixerSettings {
   preservePitch: boolean;
   isLooping: boolean;
   isMuted: boolean;
+  fxBypassed?: boolean;
   fx: MasteringFxState;
 }
 

@@ -463,6 +463,8 @@ export class StudioAudioEngine {
   private musicGain: GainNode | null = null;
   private deckAGain: GainNode | null = null;
   private deckBGain: GainNode | null = null;
+  private radioGain: GainNode | null = null;
+  private videoGain: GainNode | null = null;
 
   // Mastering FX chain
   private eqLow: BiquadFilterNode | null = null;
@@ -501,12 +503,20 @@ export class StudioAudioEngine {
   private keysGain: GainNode | null = null;
 
   private analyser: AnalyserNode | null = null;
+  private analyserL: AnalyserNode | null = null;
+  private analyserR: AnalyserNode | null = null;
+  private meterBufL: Float32Array<ArrayBuffer> | null = null;
+  private meterBufR: Float32Array<ArrayBuffer> | null = null;
   private mediaStreamDest: MediaStreamAudioDestinationNode | null = null;
 
   private deckAEl: HTMLAudioElement | null = null;
   private deckBEl: HTMLAudioElement | null = null;
+  private radioEl: HTMLAudioElement | null = null;
+  private videoEl: HTMLVideoElement | null = null;
   private deckASource: MediaElementAudioSourceNode | null = null;
   private deckBSource: MediaElementAudioSourceNode | null = null;
+  private radioSource: MediaElementAudioSourceNode | null = null;
+  private videoSource: MediaElementAudioSourceNode | null = null;
   private activeDeck: "A" | "B" = "A";
   private foleyStarted = false;
   private lastWarmth = -1;
@@ -514,6 +524,24 @@ export class StudioAudioEngine {
   public bindAudioElements(deckA: HTMLAudioElement, deckB: HTMLAudioElement): void {
     this.deckAEl = deckA;
     this.deckBEl = deckB;
+  }
+
+  public bindRadioElement(radioEl: HTMLAudioElement): void {
+    this.radioEl = radioEl;
+  }
+
+  public bindVideoElement(videoEl: HTMLVideoElement): void {
+    this.videoEl = videoEl;
+  }
+
+  public setRadioActive(active: boolean): void {
+    if (!this.ctx || !this.radioGain) return;
+    this.radioGain.gain.setTargetAtTime(active ? 1 : 0, this.ctx.currentTime, 0.04);
+  }
+
+  public setVideoActive(active: boolean): void {
+    if (!this.ctx || !this.videoGain) return;
+    this.videoGain.gain.setTargetAtTime(active ? 1 : 0, this.ctx.currentTime, 0.04);
   }
 
   public getActiveDeckName(): "A" | "B" {
@@ -549,10 +577,24 @@ export class StudioAudioEngine {
       this.analyser.fftSize = 256;
       this.analyser.smoothingTimeConstant = 0.82;
 
+      // True stereo L/R metering analysers for analog VU needles
+      const meterSplitter = this.ctx.createChannelSplitter(2);
+      this.analyserL = this.ctx.createAnalyser();
+      this.analyserL.fftSize = 256;
+      this.analyserL.smoothingTimeConstant = 0.6;
+      this.analyserR = this.ctx.createAnalyser();
+      this.analyserR.fftSize = 256;
+      this.analyserR.smoothingTimeConstant = 0.6;
+      this.meterBufL = new Float32Array(new ArrayBuffer(256 * 4));
+      this.meterBufR = new Float32Array(new ArrayBuffer(256 * 4));
+
       this.mediaStreamDest = this.ctx.createMediaStreamDestination();
 
       this.masterGain.connect(this.safetyLimiter);
       this.safetyLimiter.connect(this.analyser);
+      this.safetyLimiter.connect(meterSplitter);
+      meterSplitter.connect(this.analyserL, 0);
+      meterSplitter.connect(this.analyserR, 1);
       this.analyser.connect(this.ctx.destination);
       this.safetyLimiter.connect(this.mediaStreamDest);
 
@@ -639,8 +681,16 @@ export class StudioAudioEngine {
       this.deckBGain = this.ctx.createGain();
       this.deckBGain.gain.value = 0;
 
+      this.radioGain = this.ctx.createGain();
+      this.radioGain.gain.value = 1;
+
+      this.videoGain = this.ctx.createGain();
+      this.videoGain.gain.value = 1;
+
       this.deckAGain.connect(this.eqLow);
       this.deckBGain.connect(this.eqLow);
+      this.radioGain.connect(this.eqLow);
+      this.videoGain.connect(this.eqLow);
       this.eqLow.connect(this.eqMid);
       this.eqMid.connect(this.eqHigh);
       this.eqHigh.connect(this.tapeShaper);
@@ -696,6 +746,24 @@ export class StudioAudioEngine {
       try {
         this.deckBSource = this.ctx.createMediaElementSource(this.deckBEl);
         this.deckBSource.connect(this.deckBGain);
+      } catch {
+        // Already bound
+      }
+    }
+
+    if (this.radioEl && !this.radioSource && this.radioGain) {
+      try {
+        this.radioSource = this.ctx.createMediaElementSource(this.radioEl);
+        this.radioSource.connect(this.radioGain);
+      } catch {
+        // Already bound
+      }
+    }
+
+    if (this.videoEl && !this.videoSource && this.videoGain) {
+      try {
+        this.videoSource = this.ctx.createMediaElementSource(this.videoEl);
+        this.videoSource.connect(this.videoGain);
       } catch {
         // Already bound
       }
@@ -852,7 +920,21 @@ export class StudioAudioEngine {
     }
 
     const now = this.ctx.currentTime;
-    const fx: MasteringFxState = { ...DEFAULT_MASTERING_FX, ...(settings.fx ?? {}) };
+    const bypassed = Boolean(settings.fxBypassed);
+    const fx: MasteringFxState = bypassed
+      ? {
+          eqLowDb: 0,
+          eqMidDb: 0,
+          eqHighDb: 0,
+          tapeWarmth: 0,
+          reverbMix: 0,
+          tapeFlutter: 0,
+          busComp: 0,
+          stereoWidth: 100,
+          reverbSpace: settings.fx?.reverbSpace ?? "room",
+          eqPreset: "flat",
+        }
+      : { ...DEFAULT_MASTERING_FX, ...(settings.fx ?? {}) };
 
     // 3-band EQ
     this.eqLow.gain.setTargetAtTime(fx.eqLowDb, now, 0.03);
@@ -982,6 +1064,50 @@ export class StudioAudioEngine {
     return this.analyser;
   }
 
+  public getStereoLevels(): { leftDb: number; rightDb: number; leftPeak: number; rightPeak: number } {
+    if (!this.analyserL || !this.analyserR || !this.meterBufL || !this.meterBufR) {
+      return { leftDb: -60, rightDb: -60, leftPeak: 0, rightPeak: 0 };
+    }
+    this.analyserL.getFloatTimeDomainData(this.meterBufL);
+    this.analyserR.getFloatTimeDomainData(this.meterBufR);
+
+    let sumL = 0;
+    let sumR = 0;
+    let peakL = 0;
+    let peakR = 0;
+    const len = this.meterBufL.length;
+    for (let i = 0; i < len; i++) {
+      const vl = Math.abs(this.meterBufL[i]);
+      const vr = Math.abs(this.meterBufR[i]);
+      sumL += vl * vl;
+      sumR += vr * vr;
+      if (vl > peakL) peakL = vl;
+      if (vr > peakR) peakR = vr;
+    }
+
+    const rmsL = Math.sqrt(sumL / len);
+    const rmsR = Math.sqrt(sumR / len);
+    const leftDb = rmsL > 0.0001 ? Math.max(-60, Math.min(3, 20 * Math.log10(rmsL) + 4)) : -60;
+    const rightDb = rmsR > 0.0001 ? Math.max(-60, Math.min(3, 20 * Math.log10(rmsR) + 4)) : -60;
+    return { leftDb, rightDb, leftPeak: peakL, rightPeak: peakR };
+  }
+
+  public fadeMasterOut(durationSec = 6): void {
+    if (!this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    const cur = Math.max(0.0001, this.masterGain.gain.value);
+    this.masterGain.gain.cancelScheduledValues(now);
+    this.masterGain.gain.setValueAtTime(cur, now);
+    this.masterGain.gain.linearRampToValueAtTime(0.0001, now + Math.max(0.2, durationSec));
+  }
+
+  public restoreMasterGain(isMuted: boolean): void {
+    if (!this.ctx || !this.masterGain) return;
+    const now = this.ctx.currentTime;
+    this.masterGain.gain.cancelScheduledValues(now);
+    this.masterGain.gain.setTargetAtTime(isMuted ? 0 : 1, now, 0.04);
+  }
+
   public getMediaStream(): MediaStream | null {
     this.ensureContext();
     return this.mediaStreamDest?.stream ?? null;
@@ -1063,7 +1189,20 @@ export class StudioAudioEngine {
     const totalFrames = Math.max(1, Math.ceil(outputSeconds * sampleRate));
 
     const offline = new OfflineAudioContext(2, totalFrames, sampleRate);
-    const fx: MasteringFxState = { ...DEFAULT_MASTERING_FX, ...(settings.fx ?? {}) };
+    const fx: MasteringFxState = settings.fxBypassed
+      ? {
+          eqLowDb: 0,
+          eqMidDb: 0,
+          eqHighDb: 0,
+          tapeWarmth: 0,
+          reverbMix: 0,
+          tapeFlutter: 0,
+          busComp: 0,
+          stereoWidth: 100,
+          reverbSpace: settings.fx?.reverbSpace ?? "room",
+          eqPreset: "flat",
+        }
+      : { ...DEFAULT_MASTERING_FX, ...(settings.fx ?? {}) };
 
     const master = offline.createGain();
     master.gain.value = 0.94;

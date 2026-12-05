@@ -174,6 +174,8 @@ export function WaveformVisualizer({
     return () => window.cancelAnimationFrame(animId);
   }, []);
 
+  const isScrubbingRef = useRef(false);
+
   const handlePointer = (clientX: number, target: HTMLCanvasElement) => {
     if (!hasTrack) return;
     const rect = target.getBoundingClientRect();
@@ -191,13 +193,33 @@ export function WaveformVisualizer({
         aria-valuemax={100}
         aria-valuenow={Math.round(progress * 100)}
         tabIndex={hasTrack ? 0 : -1}
-        onClick={(e) => handlePointer(e.clientX, e.currentTarget)}
+        onPointerDown={(e) => {
+          if (!hasTrack) return;
+          isScrubbingRef.current = true;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          handlePointer(e.clientX, e.currentTarget);
+        }}
+        onPointerMove={(e) => {
+          if (!hasTrack || !isScrubbingRef.current) return;
+          handlePointer(e.clientX, e.currentTarget);
+        }}
+        onPointerUp={(e) => {
+          if (isScrubbingRef.current) {
+            isScrubbingRef.current = false;
+            if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+              e.currentTarget.releasePointerCapture(e.pointerId);
+            }
+          }
+        }}
+        onPointerCancel={() => {
+          isScrubbingRef.current = false;
+        }}
         onKeyDown={(e) => {
           if (!hasTrack) return;
           if (e.key === "ArrowRight") onSeek(Math.min(1, progress + 0.05));
           if (e.key === "ArrowLeft") onSeek(Math.max(0, progress - 0.05));
         }}
-        className={`h-full w-full rounded-md ${hasTrack ? "cursor-pointer" : "cursor-default"} focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E59A3C]`}
+        className={`h-full w-full touch-none rounded-md ${hasTrack ? "cursor-ew-resize" : "cursor-default"} focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#E59A3C]`}
       />
     </div>
   );

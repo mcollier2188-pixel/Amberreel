@@ -19,13 +19,33 @@ import {
 } from "firebase/firestore";
 import firebaseConfig from "../../firebase-applet-config.json";
 import { DEFAULT_MASTERING_FX } from "../data/studioPresets";
-import type { PomodoroDurations, StudioTrack, StudyPlaylist } from "../types/studio";
+import type { PomodoroDurations, StreamItem, StudioTrack, StudyPlaylist } from "../types/studio";
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const firestoreDatabaseId =
+  (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId ||
+  "ai-studio-amberreel-c4b53d87-a2f8-4b32-9923-612ab6340208";
+export const db = getFirestore(app, firestoreDatabaseId);
 export const auth = getAuth(app);
 
+export const WORKSPACE_SCOPES = [
+  "https://www.googleapis.com/auth/drive.file",
+  "https://www.googleapis.com/auth/drive.metadata.readonly",
+];
+
 const googleProvider = new GoogleAuthProvider();
+WORKSPACE_SCOPES.forEach((scope) => googleProvider.addScope(scope));
+
+// In-memory only OAuth access token cache (never persisted to localStorage/sessionStorage)
+let cachedWorkspaceToken: string | null = null;
+
+export function getWorkspaceAccessToken(): string | null {
+  return cachedWorkspaceToken;
+}
+
+export function clearWorkspaceAccessToken(): void {
+  cachedWorkspaceToken = null;
+}
 
 export enum OperationType {
   CREATE = "create",
@@ -91,12 +111,15 @@ async function testConnection(): Promise<void> {
 }
 void testConnection();
 
-export async function signInWithGoogle(): Promise<User> {
+export async function signInWithGoogle(): Promise<{ user: User; accessToken: string | null }> {
   const result = await signInWithPopup(auth, googleProvider);
-  return result.user;
+  const credential = GoogleAuthProvider.credentialFromResult(result);
+  cachedWorkspaceToken = credential?.accessToken ?? null;
+  return { user: result.user, accessToken: cachedWorkspaceToken };
 }
 
 export async function signOutAccount(): Promise<void> {
+  cachedWorkspaceToken = null;
   await signOut(auth);
 }
 
@@ -405,6 +428,114 @@ export function subscribeToCloudPlaylists(
         };
       });
       onPlaylists(lists);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+function clampHttpsUrl(url: string | undefined, max: number): string {
+  const clean = (url ?? "").trim().slice(0, max);
+  if (!clean) return "";
+  if (clean.startsWith("https://")) return clean;
+  return "";
+}
+
+export async function syncStreamItemToCloud(uid: string, item: StreamItem): Promise<void> {
+  const safeId = sanitizeId(item.id);
+  const path = `users/${uid}/streamItems/${safeId}`;
+  const ref = doc(db, "users", uid, "streamItems", safeId);
+  const safeUrl = clampHttpsUrl(item.url, 500);
+  if (!safeUrl) {
+    throw new Error("Only secure HTTPS stream URLs can be synced to cloud.");
+  }
+
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        title: clampString(item.title, 140, "Saved Stream"),
+        subtitle: clampString(item.subtitle, 140, ""),
+        artworkUrl: clampHttpsUrl(item.artworkUrl, 500),
+        isFavorite: Boolean(item.isFavorite),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        source: ["youtube", "spotify", "soundcloud", "radio"].includes(item.source) ? item.source : "youtube",
+        kind: ["track", "playlist", "station"].includes(item.kind) ? item.kind : "track",
+        title: clampString(item.title, 140, "Saved Stream"),
+        subtitle: clampString(item.subtitle, 140, ""),
+        url: safeUrl,
+        externalId: clampString(item.externalId, 200, safeId),
+        artworkUrl: clampHttpsUrl(item.artworkUrl, 500),
+        durationSeconds: clampNum(item.durationSeconds, 0, 86400, 0),
+        isFavorite: Boolean(item.isFavorite),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteStreamItemFromCloud(uid: string, itemId: string): Promise<void> {
+  const safeId = sanitizeId(itemId);
+  const path = `users/${uid}/streamItems/${safeId}`;
+  try {
+    await deleteDoc(doc(db, "users", uid, "streamItems", safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export function subscribeToCloudStreamItems(
+  uid: string,
+  onItems: (items: StreamItem[]) => void,
+  onError: (err: Error) => void
+): () => void {
+  const path = `users/${uid}/streamItems`;
+  const q = query(collection(db, "users", uid, "streamItems"), where("ownerId", "==", uid), limit(100));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: StreamItem[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        const createdMs = data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : Date.now();
+        const updatedMs = data.updatedAt instanceof Timestamp ? data.updatedAt.toMillis() : createdMs;
+        const source =
+          data.source === "youtube" ||
+          data.source === "spotify" ||
+          data.source === "soundcloud" ||
+          data.source === "radio"
+            ? data.source
+            : "youtube";
+        const kind = data.kind === "playlist" || data.kind === "station" ? data.kind : "track";
+        return {
+          id: d.id,
+          source,
+          kind,
+          title: String(data.title || "Saved Stream"),
+          subtitle: String(data.subtitle || ""),
+          url: String(data.url || ""),
+          externalId: String(data.externalId || d.id),
+          artworkUrl: String(data.artworkUrl || ""),
+          durationSeconds: Number(data.durationSeconds) || 0,
+          isFavorite: Boolean(data.isFavorite),
+          syncedToCloud: true,
+          createdAt: createdMs,
+          updatedAt: updatedMs,
+        };
+      });
+      onItems(items);
     },
     (err) => {
       try {

@@ -1,5 +1,20 @@
 import { useRef, useState } from "react";
-import { Award, Cloud, CloudDownload, Download, Heart, Pause, Play, Search, Trash2, Upload } from "lucide-react";
+import {
+  Award,
+  Cloud,
+  CloudDownload,
+  Download,
+  FolderOpen,
+  Heart,
+  ListPlus,
+  Loader2,
+  Pause,
+  Play,
+  Search,
+  SlidersHorizontal,
+  Trash2,
+  Upload,
+} from "lucide-react";
 import type { StudioTrack } from "../types/studio";
 import { formatTimecode } from "../lib/api";
 
@@ -10,12 +25,16 @@ interface SessionLibraryProps {
   activeTrackId: string | null;
   isPlaying: boolean;
   compact?: boolean;
+  isPickingDriveAudio?: boolean;
   onSelectTrack: (track: StudioTrack) => void;
   onToggleFavorite: (id: string) => void;
   onDeleteTrack: (id: string) => void;
+  onLoadRecipe: (track: StudioTrack) => void;
   onOpenExportForTrack: (track: StudioTrack, tab: "audio" | "video" | "license") => void;
   onRerenderCloudTrack: (track: StudioTrack) => void;
   onImportLocalAudio: (file: File) => void;
+  onPickDriveAudio: () => void;
+  onAddTrackToQueue?: (track: StudioTrack) => void;
   onViewAll?: () => void;
 }
 
@@ -24,12 +43,16 @@ export function SessionLibrary({
   activeTrackId,
   isPlaying,
   compact = false,
+  isPickingDriveAudio = false,
   onSelectTrack,
   onToggleFavorite,
   onDeleteTrack,
+  onLoadRecipe,
   onOpenExportForTrack,
   onRerenderCloudTrack,
   onImportLocalAudio,
+  onPickDriveAudio,
+  onAddTrackToQueue,
   onViewAll,
 }: SessionLibraryProps) {
   const [search, setSearch] = useState("");
@@ -78,6 +101,20 @@ export function SessionLibrary({
               e.target.value = "";
             }}
           />
+          <button
+            type="button"
+            disabled={isPickingDriveAudio}
+            onClick={onPickDriveAudio}
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#E59A3C]/40 bg-[#E59A3C]/10 px-3 text-xs font-medium text-[#F0AE52] transition-colors hover:bg-[#E59A3C]/20 disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            {isPickingDriveAudio ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+            ) : (
+              <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+            )}
+            <span>{isPickingDriveAudio ? "Loading Drive..." : "Google Drive"}</span>
+          </button>
+
           <button
             type="button"
             onClick={() => audioInputRef.current?.click()}
@@ -245,6 +282,28 @@ export function SessionLibrary({
                   >
                     <Heart className={`h-4 w-4 ${track.isFavorite ? "fill-current" : ""}`} aria-hidden="true" />
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => onLoadRecipe(track)}
+                    title="Load mood, BPM, instruments & foley into Composer"
+                    className="inline-flex h-8 items-center gap-1 rounded-md border border-[#F3EFE8]/[0.08] bg-[#121110] px-2.5 text-xs font-medium text-[#9A9286] transition-colors hover:border-[#E59A3C]/45 hover:text-[#F3EFE8] whitespace-nowrap cursor-pointer"
+                  >
+                    <SlidersHorizontal className="h-3 w-3 text-[#E59A3C]" aria-hidden="true" />
+                    <span>Recipe</span>
+                  </button>
+
+                  {hasAudio && onAddTrackToQueue && (
+                    <button
+                      type="button"
+                      onClick={() => onAddTrackToQueue(track)}
+                      title="Add to Up Next queue"
+                      className="inline-flex h-8 items-center gap-1 rounded-md border border-[#F3EFE8]/[0.08] bg-[#121110] px-2.5 text-xs font-medium text-[#9A9286] transition-colors hover:border-[#E59A3C]/45 hover:text-[#F3EFE8] whitespace-nowrap cursor-pointer"
+                    >
+                      <ListPlus className="h-3 w-3 text-[#E59A3C]" aria-hidden="true" />
+                      <span>Queue</span>
+                    </button>
+                  )}
 
                   {!hasAudio ? (
                     <button

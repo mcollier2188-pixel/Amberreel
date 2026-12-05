@@ -2,6 +2,7 @@ import { onAuthStateChanged } from "firebase/auth";
 import type { User } from "firebase/auth";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, X } from "lucide-react";
+import { BottomMiniPlayer } from "./components/BottomMiniPlayer";
 import { CloudSyncBar } from "./components/CloudSyncBar";
 import { ComposerConsole } from "./components/ComposerConsole";
 import { ExportStudioModal } from "./components/ExportStudioModal";
@@ -10,6 +11,9 @@ import { FullscreenFocusOverlay } from "./components/FullscreenFocusOverlay";
 import { PomodoroPanel } from "./components/PomodoroPanel";
 import { RadioPlaylistsPanel } from "./components/RadioPlaylistsPanel";
 import { SessionLibrary } from "./components/SessionLibrary";
+import { StreamHub } from "./components/StreamHub";
+import { StreamPlayerHost } from "./components/StreamPlayerHost";
+import type { StreamPlayerHandle } from "./components/StreamPlayerHost";
 import { TapeDeck } from "./components/TapeDeck";
 import { TopBar } from "./components/TopBar";
 import { DEFAULT_MASTERING_FX, INSTRUMENT_OPTIONS, MOOD_PRESETS } from "./data/studioPresets";
@@ -27,27 +31,48 @@ import {
 import { studioAudio } from "./lib/audioEngine";
 import {
   auth,
+  clearWorkspaceAccessToken,
   deletePlaylistFromCloud,
+  deleteStreamItemFromCloud,
   deleteTrackFromCloud,
   ensureCloudUserProfile,
+  getWorkspaceAccessToken,
   signInWithGoogle,
   signOutAccount,
   subscribeToCloudPlaylists,
+  subscribeToCloudStreamItems,
   subscribeToCloudTracks,
   syncCloudProfileStats,
   syncPlaylistToCloud,
+  syncStreamItemToCloud,
   syncTrackToCloud,
 } from "./lib/firebase";
 import {
+  downloadDriveFileAsLocalFile,
+  openGooglePicker,
+  uploadBlobToGoogleDrive,
+} from "./lib/googlePicker";
+import {
+  disconnectSpotifyAccount,
+  fetchSpotifyAuthUrl,
+  fetchSpotifyPlaylists,
+  fetchSpotifyStatus,
+  fetchYouTubeStatus,
+  setSpotifySessionToken,
+} from "./lib/streamApi";
+import {
   deletePlaylist,
+  deleteStreamItem,
   deleteTrack,
   getAllPlaylists,
+  getAllStreamItems,
   getAllTracks,
   loadMixerDefaults,
   loadPomodoroDurations,
   saveMixerDefaults,
   savePlaylist,
   savePomodoroDurations,
+  saveStreamItem,
   saveTrack,
 } from "./lib/trackDb";
 import type {
@@ -56,7 +81,11 @@ import type {
   MixerSettings,
   PomodoroDurations,
   PomodoroPhase,
+  QueueEntry,
   SceneImageAttachment,
+  SpotifyConnectionStatus,
+  SpotifyPlaylistSummary,
+  StreamItem,
   StudioTrack,
   StudioView,
   StudyPlaylist,
@@ -142,25 +171,58 @@ export default function App() {
   const [completedSessions, setCompletedSessions] = useState<number>(0);
   const [syncWithAudio, setSyncWithAudio] = useState<boolean>(true);
   const [fullscreenFocusOpen, setFullscreenFocusOpen] = useState<boolean>(false);
+  const [sleepMinutes, setSleepMinutes] = useState<number | null>(null);
+  const [sleepSecondsRemaining, setSleepSecondsRemaining] = useState<number | null>(null);
 
-  // Firebase Cloud Sync state
+  // Stream Hub & Unified Up Next Queue state
+  const [savedStreams, setSavedStreams] = useState<StreamItem[]>([]);
+  const [activePlaybackSource, setActivePlaybackSource] = useState<"amberreel" | "stream">("amberreel");
+  const [activeStream, setActiveStream] = useState<StreamItem | null>(null);
+  const [isStreamPlaying, setIsStreamPlaying] = useState<boolean>(false);
+  const [streamCurrentTime, setStreamCurrentTime] = useState<number>(0);
+  const [streamDuration, setStreamDuration] = useState<number>(0);
+  const [queue, setQueue] = useState<QueueEntry[]>([]);
+  const [queueIndex, setQueueIndex] = useState<number>(-1);
+  const [youtubeConfigured, setYoutubeConfigured] = useState<boolean>(false);
+  const [spotifyStatus, setSpotifyStatus] = useState<SpotifyConnectionStatus>({
+    configured: false,
+    connected: false,
+  });
+  const [spotifyPlaylists, setSpotifyPlaylists] = useState<SpotifyPlaylistSummary[]>([]);
+  const [isConnectingSpotify, setIsConnectingSpotify] = useState<boolean>(false);
+
+  // Firebase Cloud Sync & Google Picker Workspace state
   const [authReady, setAuthReady] = useState<boolean>(false);
   const [cloudUser, setCloudUser] = useState<User | null>(null);
   const [isSigningIn, setIsSigningIn] = useState<boolean>(false);
+  const [hasDriveToken, setHasDriveToken] = useState<boolean>(false);
+  const [isPickingDriveScene, setIsPickingDriveScene] = useState<boolean>(false);
+  const [isPickingDriveAudio, setIsPickingDriveAudio] = useState<boolean>(false);
+  const [isSavingToDrive, setIsSavingToDrive] = useState<boolean>(false);
   const [syncStatus, setSyncStatus] = useState<"signed-out" | "syncing" | "synced" | "error">("signed-out");
 
-  // Dual audio elements (Deck A & Deck B)
+  // Dual audio elements (Deck A & Deck B) + Persistent Stream Player Host
   const deckARef = useRef<HTMLAudioElement | null>(null);
   const deckBRef = useRef<HTMLAudioElement | null>(null);
+  const streamPlayerRef = useRef<StreamPlayerHandle | null>(null);
   const deckUrlsRef = useRef<{ A: string | null; B: string | null }>({ A: null, B: null });
+  const localVideoObjectUrlRef = useRef<string | null>(null);
   const skipNextDeckLoadRef = useRef<boolean>(false);
   const crossfadeLockRef = useRef<boolean>(false);
 
   const sceneSectionRef = useRef<HTMLDivElement | null>(null);
   const pomodoroTargetEndRef = useRef<number | null>(null);
+  const sleepTargetEndRef = useRef<number | null>(null);
+  const sleepFadeTriggeredRef = useRef<boolean>(false);
   const debouncedCloudSaveRef = useRef<number | null>(null);
   const tracksRef = useRef<StudioTrack[]>(tracks);
   tracksRef.current = tracks;
+  const savedStreamsRef = useRef<StreamItem[]>(savedStreams);
+  savedStreamsRef.current = savedStreams;
+  const queueRef = useRef<QueueEntry[]>(queue);
+  queueRef.current = queue;
+  const queueIndexRef = useRef<number>(queueIndex);
+  queueIndexRef.current = queueIndex;
 
   const activeTrack = useMemo(
     () => tracks.find((t) => t.id === activeTrackId) ?? null,
@@ -179,38 +241,135 @@ export default function App() {
       .sort((a, b) => (a.takeLabel || "").localeCompare(b.takeLabel || ""));
   }, [tracks, activeTrack]);
 
-  // Bind Dual Audio Elements to Web Audio studio engine
+  // Bind Dual Audio Elements to Web Audio studio engine & clean up local video object URLs on unmount
   useEffect(() => {
     if (deckARef.current && deckBRef.current) {
       studioAudio.bindAudioElements(deckARef.current, deckBRef.current);
     }
+    return () => {
+      if (localVideoObjectUrlRef.current) {
+        URL.revokeObjectURL(localVideoObjectUrlRef.current);
+        localVideoObjectUrlRef.current = null;
+      }
+    };
   }, []);
 
-  // Load local IndexedDB tracks & playlists on mount
+  // Load local IndexedDB tracks, playlists, and saved external streams on mount
   useEffect(() => {
     let mounted = true;
-    Promise.all([getAllTracks().catch(() => []), getAllPlaylists().catch(() => [])]).then(
-      ([loadedTracks, loadedPlaylists]) => {
-        if (!mounted) return;
-        setTracks(loadedTracks);
-        setPlaylists(loadedPlaylists);
-        if (loadedTracks.length > 0) {
-          setActiveTrackId(loadedTracks[0].id);
-        }
+    Promise.all([
+      getAllTracks().catch(() => []),
+      getAllPlaylists().catch(() => []),
+      getAllStreamItems().catch(() => []),
+    ]).then(([loadedTracks, loadedPlaylists, loadedStreams]) => {
+      if (!mounted) return;
+      setTracks(loadedTracks);
+      setPlaylists(loadedPlaylists);
+      setSavedStreams(loadedStreams);
+      if (loadedTracks.length > 0) {
+        setActiveTrackId(loadedTracks[0].id);
       }
-    );
+    });
     return () => {
       mounted = false;
     };
   }, []);
 
-  // Firebase Auth listener
+  // Load YouTube & Spotify integration status on mount
+  useEffect(() => {
+    let mounted = true;
+    fetchYouTubeStatus()
+      .then((res) => {
+        if (mounted) setYoutubeConfigured(res.configured);
+      })
+      .catch(() => {});
+    fetchSpotifyStatus()
+      .then((status) => {
+        if (mounted) setSpotifyStatus(status);
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  // Load Spotify playlists whenever connected
+  useEffect(() => {
+    if (!spotifyStatus.connected) {
+      setSpotifyPlaylists([]);
+      return;
+    }
+    let mounted = true;
+    fetchSpotifyPlaylists()
+      .then((pls) => {
+        if (mounted) setSpotifyPlaylists(pls);
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, [spotifyStatus.connected]);
+
+  // Listen for Spotify OAuth popup postMessage callback (validated origin)
+  useEffect(() => {
+    const handleMessage = (event: MessageEvent) => {
+      const origin = event.origin || "";
+      const isTrustedOrigin =
+        origin === window.location.origin ||
+        origin.endsWith(".run.app") ||
+        origin.startsWith("http://localhost:") ||
+        origin.startsWith("http://127.0.0.1:");
+      if (!isTrustedOrigin || !event.data || typeof event.data !== "object") return;
+
+      const payload = event.data as {
+        type?: string;
+        provider?: string;
+        sessionToken?: string;
+        message?: string;
+      };
+      if (payload.provider !== "spotify") return;
+
+      if (payload.type === "OAUTH_AUTH_SUCCESS") {
+        if (payload.sessionToken) {
+          setSpotifySessionToken(payload.sessionToken);
+        }
+        setIsConnectingSpotify(false);
+        void fetchSpotifyStatus()
+          .then((status) => {
+            setSpotifyStatus(status);
+            if (status.connected) {
+              setNotice({
+                type: "success",
+                text: `Connected Spotify as ${status.displayName || "Spotify Listener"}.`,
+              });
+              return fetchSpotifyPlaylists().then(setSpotifyPlaylists);
+            }
+          })
+          .catch(() => {});
+      } else if (payload.type === "OAUTH_AUTH_ERROR") {
+        setIsConnectingSpotify(false);
+        setNotice({
+          type: "error",
+          text: payload.message || "Spotify authorization was cancelled or failed.",
+        });
+      }
+    };
+
+    window.addEventListener("message", handleMessage);
+    return () => window.removeEventListener("message", handleMessage);
+  }, []);
+
+  // Firebase Auth listener (clears in-memory Workspace token on sign-out)
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
       setCloudUser(user);
       setAuthReady(true);
       if (!user) {
+        clearWorkspaceAccessToken();
+        setHasDriveToken(false);
         setSyncStatus("signed-out");
+      } else {
+        setHasDriveToken(Boolean(getWorkspaceAccessToken()));
       }
     });
     return unsub;
@@ -224,6 +383,7 @@ export default function App() {
 
     let unsubTracks: (() => void) | null = null;
     let unsubPlaylists: (() => void) | null = null;
+    let unsubStreams: (() => void) | null = null;
 
     ensureCloudUserProfile(cloudUser, pomodoroDurations, completedSessions)
       .then((profile) => {
@@ -232,10 +392,14 @@ export default function App() {
         savePomodoroDurations(profile.durations);
         setCompletedSessions(profile.completedSessions);
 
-        // Push any local-only tracks up to Firestore once on sign-in
+        // Push any local-only tracks & saved streams up to Firestore once on sign-in
         const unsyncedLocals = tracksRef.current.filter((t) => !t.syncedToCloud).slice(0, 15);
         for (const localTrack of unsyncedLocals) {
           void syncTrackToCloud(cloudUser.uid, localTrack).catch(() => {});
+        }
+        const unsyncedStreams = savedStreamsRef.current.filter((s) => !s.syncedToCloud).slice(0, 20);
+        for (const localStream of unsyncedStreams) {
+          void syncStreamItemToCloud(cloudUser.uid, localStream).catch(() => {});
         }
 
         unsubTracks = subscribeToCloudTracks(
@@ -289,6 +453,25 @@ export default function App() {
             if (!cancelled) setSyncStatus("error");
           }
         );
+
+        unsubStreams = subscribeToCloudStreamItems(
+          cloudUser.uid,
+          (cloudStreams) => {
+            if (cancelled) return;
+            setSavedStreams((prev) => {
+              const byId = new Map<string, StreamItem>();
+              for (const local of prev) byId.set(local.id, local);
+              for (const cloud of cloudStreams) {
+                byId.set(cloud.id, cloud);
+                void saveStreamItem(cloud).catch(() => {});
+              }
+              return Array.from(byId.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+            });
+          },
+          () => {
+            if (!cancelled) setSyncStatus("error");
+          }
+        );
       })
       .catch(() => {
         if (!cancelled) setSyncStatus("error");
@@ -298,6 +481,7 @@ export default function App() {
       cancelled = true;
       unsubTracks?.();
       unsubPlaylists?.();
+      unsubStreams?.();
     };
   }, [authReady, cloudUser?.uid]);
 
@@ -388,7 +572,10 @@ export default function App() {
     async (startSec?: number) => {
       const el = studioAudio.getActiveAudioElement();
       if (!el || !activeTrack?.audioBlob) return;
+      streamPlayerRef.current?.stopAll();
+      setActivePlaybackSource("amberreel");
       studioAudio.ensureContext();
+      studioAudio.restoreMasterGain(mixer.isMuted);
       studioAudio.applyMixer(mixer, foleyEnabled);
       if (typeof startSec === "number") {
         el.currentTime = Math.max(0, startSec);
@@ -541,10 +728,11 @@ export default function App() {
           });
           if (syncWithAudio) {
             pauseTrackPlayback();
+            streamPlayerRef.current?.pause();
           }
           setNotice({
             type: "success",
-            text: "Focus block complete. Take a short breather—your tape has been paused.",
+            text: "Focus block complete. Take a short breather—playback has been paused.",
           });
         } else {
           setNotice({
@@ -557,6 +745,58 @@ export default function App() {
 
     return () => window.clearInterval(intervalId);
   }, [pomodoroRunning, pomodoroPhase, syncWithAudio, pauseTrackPlayback, cloudUser, pomodoroDurations]);
+
+  // Auto-Fade Sleep Timer (ramps Web Audio master AND external streams smoothly to silence over final 6s)
+  useEffect(() => {
+    if (sleepMinutes === null) {
+      sleepTargetEndRef.current = null;
+      sleepFadeTriggeredRef.current = false;
+      setSleepSecondsRemaining(null);
+      return;
+    }
+
+    if (!sleepTargetEndRef.current) {
+      sleepTargetEndRef.current = Date.now() + sleepMinutes * 60 * 1000;
+      sleepFadeTriggeredRef.current = false;
+      setSleepSecondsRemaining(sleepMinutes * 60);
+    }
+
+    const intervalId = window.setInterval(() => {
+      const target = sleepTargetEndRef.current;
+      if (!target) return;
+      const remaining = Math.max(0, Math.ceil((target - Date.now()) / 1000));
+      setSleepSecondsRemaining(remaining);
+
+      if (remaining <= 6 && remaining > 0) {
+        if (!sleepFadeTriggeredRef.current) {
+          sleepFadeTriggeredRef.current = true;
+          studioAudio.fadeMasterOut(remaining);
+        }
+        const scaledVol = Math.round((remaining / 6) * (mixer.isMuted ? 0 : mixer.musicVolume));
+        streamPlayerRef.current?.setVolume(scaledVol);
+      }
+
+      if (remaining === 0) {
+        window.clearInterval(intervalId);
+        sleepTargetEndRef.current = null;
+        sleepFadeTriggeredRef.current = false;
+        setSleepMinutes(null);
+        setSleepSecondsRemaining(null);
+        setIsRadioRunning(false);
+        pauseTrackPlayback();
+        streamPlayerRef.current?.pause();
+        setFoleyEnabled(false);
+        studioAudio.restoreMasterGain(mixer.isMuted);
+        streamPlayerRef.current?.setVolume(mixer.isMuted ? 0 : mixer.musicVolume);
+        setNotice({
+          type: "success",
+          text: "Sleep fade completed. Music, streams, and ambient foley have gently faded out.",
+        });
+      }
+    }, 300);
+
+    return () => window.clearInterval(intervalId);
+  }, [sleepMinutes, pauseTrackPlayback, mixer.isMuted, mixer.musicVolume]);
 
   // Debounced persist of Mastering FX & Loop Trim onto active track (local + cloud)
   const schedulePersistTrack = useCallback(
@@ -601,6 +841,74 @@ export default function App() {
         return prev.length > 1 ? prev.filter((id) => id !== instrumentId) : prev;
       }
       return [...prev, instrumentId];
+    });
+  };
+
+  const handleSurpriseRecipe = () => {
+    const candidates = MOOD_PRESETS.filter((m) => m.id !== moodId);
+    const chosen = candidates[Math.floor(Math.random() * candidates.length)] ?? MOOD_PRESETS[0];
+    const bpmJitter = Math.floor(Math.random() * 9) - 4;
+    const nextBpm = Math.max(62, Math.min(116, chosen.defaultBpm + bpmJitter));
+
+    const extraPool = INSTRUMENT_OPTIONS.filter((opt) => !chosen.defaultInstruments.includes(opt.id));
+    const bonusInst = extraPool[Math.floor(Math.random() * extraPool.length)];
+    const nextInstruments = bonusInst
+      ? [...chosen.defaultInstruments.slice(0, 3), bonusInst.id]
+      : [...chosen.defaultInstruments];
+
+    setMoodId(chosen.id);
+    setBpm(nextBpm);
+    setInstruments(nextInstruments);
+    setTitleHint("");
+    setMixer((prev) => ({
+      ...prev,
+      rainLevel: chosen.suggestedFoley.rain,
+      vinylLevel: chosen.suggestedFoley.vinyl,
+      cafeLevel: chosen.suggestedFoley.cafe,
+      fireplaceLevel: chosen.suggestedFoley.fireplace,
+      nightWindLevel: chosen.suggestedFoley.nightWind,
+      softKeysLevel: chosen.suggestedFoley.softKeys,
+    }));
+    setNotice({
+      type: "success",
+      text: `Loaded surprise recipe: ${chosen.label} at ${nextBpm} BPM.`,
+    });
+  };
+
+  const handleLoadTrackRecipe = (track: StudioTrack) => {
+    const matchedMood = MOOD_PRESETS.find((m) => m.id === track.moodId) ?? MOOD_PRESETS[0];
+    const mappedInstIds = track.instruments
+      .map((label) => {
+        const lower = label.toLowerCase();
+        return INSTRUMENT_OPTIONS.find(
+          (opt) => opt.id === lower || opt.shortLabel.toLowerCase() === lower
+        )?.id;
+      })
+      .filter((id): id is string => Boolean(id));
+
+    setMoodId(matchedMood.id);
+    setBpm(Math.max(60, Math.min(120, Math.round(track.bpm || matchedMood.defaultBpm))));
+    setInstruments(mappedInstIds.length > 0 ? mappedInstIds : matchedMood.defaultInstruments);
+    setLengthMode(track.lengthMode);
+    setTitleHint(`${track.title} Remix`);
+
+    if (track.savedFoley) {
+      setMixer((prev) => ({
+        ...prev,
+        rainLevel: track.savedFoley!.rain,
+        vinylLevel: track.savedFoley!.vinyl,
+        cafeLevel: track.savedFoley!.cafe,
+        fireplaceLevel: track.savedFoley!.fireplace,
+        nightWindLevel: track.savedFoley!.nightWind,
+        softKeysLevel: track.savedFoley!.softKeys,
+      }));
+    }
+
+    setActiveView("studio");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    setNotice({
+      type: "success",
+      text: `Loaded "${track.title}" recipe (${track.bpm} BPM · ${matchedMood.label}) into Composer.`,
     });
   };
 
@@ -926,6 +1234,325 @@ export default function App() {
     setCurrentTime(next);
   };
 
+  // Stream Hub & Unified Up Next Queue Handlers
+  const handlePlayStream = useCallback(
+    (item: StreamItem, fromQueueIndex?: number) => {
+      pauseTrackPlayback();
+      setIsRadioRunning(false);
+
+      // Clicking the currently active stream toggles pause/resume
+      if (
+        fromQueueIndex === undefined &&
+        activePlaybackSource === "stream" &&
+        activeStream?.url === item.url &&
+        activeStream?.externalId === item.externalId
+      ) {
+        streamPlayerRef.current?.togglePlay();
+        return;
+      }
+
+      setActivePlaybackSource("stream");
+      setActiveStream(item);
+      setStreamCurrentTime(0);
+      setStreamDuration(item.durationSeconds || 0);
+      void streamPlayerRef.current?.playStream(item);
+
+      if (typeof fromQueueIndex === "number") {
+        setQueueIndex(fromQueueIndex);
+      } else {
+        const existingIdx = queueRef.current.findIndex(
+          (entry) => entry.streamItem?.url === item.url && entry.streamItem?.externalId === item.externalId
+        );
+        if (existingIdx >= 0) {
+          setQueueIndex(existingIdx);
+        } else if (queueRef.current.length === 0) {
+          const entry: QueueEntry = {
+            id: crypto.randomUUID(),
+            source: item.source,
+            kind: item.kind,
+            title: item.title,
+            subtitle: item.subtitle,
+            artworkUrl: item.artworkUrl,
+            streamItem: item,
+            durationSeconds: item.durationSeconds,
+          };
+          setQueue([entry]);
+          setQueueIndex(0);
+        }
+      }
+    },
+    [pauseTrackPlayback, activePlaybackSource, activeStream]
+  );
+
+  const handleAddStreamToQueue = useCallback((item: StreamItem) => {
+    const entry: QueueEntry = {
+      id: crypto.randomUUID(),
+      source: item.source,
+      kind: item.kind,
+      title: item.title,
+      subtitle: item.subtitle,
+      artworkUrl: item.artworkUrl,
+      streamItem: item,
+      durationSeconds: item.durationSeconds,
+    };
+    setQueue((prev) => [...prev, entry]);
+    setNotice({ type: "success", text: `Added "${item.title}" to Up Next queue.` });
+  }, []);
+
+  const handleAddTrackToQueue = useCallback((track: StudioTrack) => {
+    const entry: QueueEntry = {
+      id: crypto.randomUUID(),
+      source: "amberreel",
+      kind: "track",
+      title: track.title,
+      subtitle: `${track.bpm} BPM · ${track.moodLabel}`,
+      artworkUrl: track.coverArtDataUrl || track.sceneThumbnailUrl,
+      trackId: track.id,
+      durationSeconds: track.durationSeconds,
+    };
+    setQueue((prev) => [...prev, entry]);
+    setNotice({ type: "success", text: `Added "${track.title}" to Up Next queue.` });
+  }, []);
+
+  const handleJumpToQueueIndex = useCallback(
+    (idx: number) => {
+      const entry = queueRef.current[idx];
+      if (!entry) return;
+      setQueueIndex(idx);
+      if (entry.source === "amberreel" && entry.trackId) {
+        const target = tracksRef.current.find((t) => t.id === entry.trackId);
+        if (!target?.audioBlob) {
+          setNotice({ type: "error", text: `"${entry.title}" needs local audio cached before playing.` });
+          return;
+        }
+        streamPlayerRef.current?.stopAll();
+        setActivePlaybackSource("amberreel");
+        setIsRadioRunning(false);
+        setActiveTrackId(target.id);
+        window.setTimeout(() => {
+          void startTrackPlaybackAt(target.trimStartSec || 0);
+        }, 120);
+      } else if (entry.streamItem) {
+        handlePlayStream(entry.streamItem, idx);
+      }
+    },
+    [handlePlayStream, startTrackPlaybackAt]
+  );
+
+  const handleQueueNext = useCallback(() => {
+    const list = queueRef.current;
+    if (list.length === 0) return;
+    const nextIdx = (queueIndexRef.current + 1) % list.length;
+    handleJumpToQueueIndex(nextIdx);
+  }, [handleJumpToQueueIndex]);
+
+  const handleQueuePrev = useCallback(() => {
+    const list = queueRef.current;
+    if (list.length === 0) return;
+    const cur = queueIndexRef.current;
+    const prevIdx = cur <= 0 ? list.length - 1 : cur - 1;
+    handleJumpToQueueIndex(prevIdx);
+  }, [handleJumpToQueueIndex]);
+
+  const handleMoveQueueItem = useCallback((index: number, direction: -1 | 1) => {
+    setQueue((prev) => {
+      const target = index + direction;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      const [moved] = copy.splice(index, 1);
+      copy.splice(target, 0, moved);
+      return copy;
+    });
+    setQueueIndex((cur) => {
+      if (cur === index) return index + direction;
+      if (cur === index + direction) return index;
+      return cur;
+    });
+  }, []);
+
+  const handleRemoveQueueItem = useCallback((id: string) => {
+    const removedIdx = queueRef.current.findIndex((e) => e.id === id);
+    setQueue((prev) => prev.filter((e) => e.id !== id));
+    setQueueIndex((cur) => {
+      if (removedIdx < 0) return cur;
+      if (cur === removedIdx) return -1;
+      if (cur > removedIdx) return cur - 1;
+      return cur;
+    });
+  }, []);
+
+  const handleShuffleQueue = useCallback(() => {
+    setQueue((prev) => {
+      if (prev.length < 2) return prev;
+      const copy = [...prev];
+      for (let i = copy.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [copy[i], copy[j]] = [copy[j], copy[i]];
+      }
+      return copy;
+    });
+    setQueueIndex(0);
+    setNotice({ type: "success", text: "Shuffled Up Next queue." });
+  }, []);
+
+  const handleClearQueue = useCallback(() => {
+    setQueue([]);
+    setQueueIndex(-1);
+  }, []);
+
+  const handleImportLocalVideo = useCallback(
+    (file: File) => {
+      const lowerName = file.name.toLowerCase();
+      const isSupportedVideo =
+        file.type.startsWith("video/") ||
+        /\.(mp4|webm|ogv|ogg|m4v|mov)$/.test(lowerName);
+      if (!isSupportedVideo) {
+        setNotice({
+          type: "error",
+          text: "Please select an MP4, WebM, OGG, or MOV video file.",
+        });
+        return;
+      }
+
+      if (localVideoObjectUrlRef.current) {
+        URL.revokeObjectURL(localVideoObjectUrlRef.current);
+      }
+      const objectUrl = URL.createObjectURL(file);
+      localVideoObjectUrlRef.current = objectUrl;
+
+      const cleanTitle = file.name.replace(/\.[^.]+$/, "").trim() || "Local Studio Video";
+      const now = Date.now();
+      const localItem: StreamItem = {
+        id: `local_vid_${crypto.randomUUID()}`,
+        source: "video",
+        kind: "video",
+        title: cleanTitle,
+        subtitle: "Local Device Video · Analog EQ & VU",
+        url: objectUrl,
+        externalId: cleanTitle,
+        artworkUrl: "",
+        durationSeconds: 0,
+        isFavorite: false,
+        isLocalFile: true,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      setActiveView("stream");
+      handlePlayStream(localItem);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      setNotice({
+        type: "success",
+        text: `Playing local video "${cleanTitle}" through AmberReel's analog EQ and VU meters.`,
+      });
+    },
+    [handlePlayStream]
+  );
+
+  const handleSaveStream = useCallback(
+    (item: StreamItem) => {
+      if (item.isLocalFile || !item.url.startsWith("https://")) {
+        setNotice({
+          type: "error",
+          text: "Local device video files play directly from your device and cannot be cloud-bookmarked. Public HTTPS video links can be saved & synced.",
+        });
+        return;
+      }
+      const already = savedStreamsRef.current.find((s) => s.url === item.url);
+      if (already) {
+        setNotice({ type: "success", text: `"${item.title}" is already in your Saved Streams.` });
+        return;
+      }
+      const now = Date.now();
+      const record: StreamItem = {
+        ...item,
+        id: item.id || crypto.randomUUID(),
+        createdAt: item.createdAt || now,
+        updatedAt: now,
+        syncedToCloud: Boolean(cloudUser),
+      };
+      setSavedStreams((prev) => [record, ...prev]);
+      void saveStreamItem(record).catch(() => {});
+      if (cloudUser) {
+        void syncStreamItemToCloud(cloudUser.uid, record).catch(() => {});
+      }
+      setNotice({
+        type: "success",
+        text: cloudUser
+          ? `Saved "${record.title}" to your Firebase cloud stream library.`
+          : `Saved "${record.title}" locally. Sign in with Google to sync across devices.`,
+      });
+    },
+    [cloudUser]
+  );
+
+  const handleDeleteSavedStream = useCallback(
+    (id: string) => {
+      setSavedStreams((prev) => prev.filter((s) => s.id !== id));
+      void deleteStreamItem(id).catch(() => {});
+      if (cloudUser) {
+        void deleteStreamItemFromCloud(cloudUser.uid, id).catch(() => {});
+      }
+    },
+    [cloudUser]
+  );
+
+  const handleConnectSpotify = async () => {
+    if (isConnectingSpotify) return;
+    setIsConnectingSpotify(true);
+    setNotice(null);
+    try {
+      const { url } = await fetchSpotifyAuthUrl();
+      const popup = window.open(url, "spotify_oauth", "width=600,height=720");
+      if (!popup) {
+        setIsConnectingSpotify(false);
+        setNotice({
+          type: "error",
+          text: "Popup was blocked by your browser. Please allow popups for this site to connect Spotify.",
+        });
+      }
+    } catch (err) {
+      setIsConnectingSpotify(false);
+      setNotice({
+        type: "error",
+        text: err instanceof Error ? err.message : "Could not start Spotify OAuth sign-in.",
+      });
+    }
+  };
+
+  const handleDisconnectSpotify = async () => {
+    try {
+      await disconnectSpotifyAccount();
+    } catch {
+      // Clear local state regardless
+    }
+    setSpotifySessionToken(null);
+    setSpotifyPlaylists([]);
+    setSpotifyStatus((prev) => ({ ...prev, connected: false, displayName: undefined, product: undefined }));
+    if (activeStream?.source === "spotify") {
+      streamPlayerRef.current?.stopAll();
+    }
+    setNotice({ type: "success", text: "Disconnected Spotify account." });
+  };
+
+  const handleUnifiedTogglePlay = () => {
+    if (activePlaybackSource === "stream" && activeStream) {
+      streamPlayerRef.current?.togglePlay();
+      return;
+    }
+    handleTogglePlay();
+  };
+
+  const handleUnifiedSeek = (fraction: number) => {
+    if (activePlaybackSource === "stream" && activeStream) {
+      if (streamDuration > 0) {
+        streamPlayerRef.current?.seekTo(fraction * streamDuration);
+      }
+      return;
+    }
+    handleSeek(fraction);
+  };
+
   const handleChangeFx = (patch: Partial<MasteringFxState>) => {
     const nextFx: MasteringFxState = { ...mixer.fx, ...patch };
     setMixer((prev) => ({ ...prev, fx: nextFx }));
@@ -1147,16 +1774,33 @@ export default function App() {
     setNotice({ type: "success", text: `Loaded "${importedTrack.title}" onto the analog deck.` });
   };
 
-  // Cloud Sign-in / Sign-out
+  // Cloud Sign-in / Sign-out & Google Picker Workspace Token Helper
+  const obtainWorkspaceToken = async (): Promise<string | null> => {
+    const existing = getWorkspaceAccessToken();
+    if (existing) {
+      setHasDriveToken(true);
+      return existing;
+    }
+    setIsSigningIn(true);
+    try {
+      const { accessToken } = await signInWithGoogle();
+      setHasDriveToken(Boolean(accessToken));
+      return accessToken;
+    } finally {
+      setIsSigningIn(false);
+    }
+  };
+
   const handleSignIn = async () => {
     if (isSigningIn) return;
     setIsSigningIn(true);
     setNotice(null);
     try {
-      const user = await signInWithGoogle();
+      const { user, accessToken } = await signInWithGoogle();
+      setHasDriveToken(Boolean(accessToken));
       setNotice({
         type: "success",
-        text: `Signed in as ${user.displayName || user.email}. Cloud library sync active.`,
+        text: `Signed in as ${user.displayName || user.email}. Cloud library sync and Google Picker are ready.`,
       });
     } catch (err) {
       setNotice({
@@ -1170,7 +1814,122 @@ export default function App() {
 
   const handleSignOut = async () => {
     await signOutAccount();
+    setHasDriveToken(false);
     setNotice({ type: "success", text: "Signed out. Your local studio tapes remain stored in this browser." });
+  };
+
+  const handlePickDriveScene = async () => {
+    if (isPickingDriveScene) return;
+    setNotice(null);
+    try {
+      const token = await obtainWorkspaceToken();
+      if (!token) {
+        setNotice({ type: "error", text: "Sign in with Google and grant Drive access to open Google Picker." });
+        return;
+      }
+      setIsPickingDriveScene(true);
+      const picked = await openGooglePicker(token, "image");
+      if (!picked) return;
+
+      const file = await downloadDriveFileAsLocalFile(picked, token);
+      await handleUploadSceneFile(file);
+    } catch (err) {
+      if (typeof err === "object" && err !== null && "code" in err && (err as { code?: string }).code === "TOKEN_EXPIRED") {
+        clearWorkspaceAccessToken();
+        setHasDriveToken(false);
+      }
+      setNotice({
+        type: "error",
+        text: err instanceof Error ? err.message : "Could not load scene photo from Google Drive.",
+      });
+    } finally {
+      setIsPickingDriveScene(false);
+    }
+  };
+
+  const handlePickDriveAudio = async () => {
+    if (isPickingDriveAudio) return;
+    setNotice(null);
+    try {
+      const token = await obtainWorkspaceToken();
+      if (!token) {
+        setNotice({ type: "error", text: "Sign in with Google and grant Drive access to import from Google Picker." });
+        return;
+      }
+      setIsPickingDriveAudio(true);
+      const picked = await openGooglePicker(token, "audio");
+      if (!picked) return;
+
+      const file = await downloadDriveFileAsLocalFile(picked, token);
+      await handleImportLocalAudio(file);
+    } catch (err) {
+      if (typeof err === "object" && err !== null && "code" in err && (err as { code?: string }).code === "TOKEN_EXPIRED") {
+        clearWorkspaceAccessToken();
+        setHasDriveToken(false);
+      }
+      setNotice({
+        type: "error",
+        text: err instanceof Error ? err.message : "Could not import audio from Google Drive.",
+      });
+    } finally {
+      setIsPickingDriveAudio(false);
+    }
+  };
+
+  const handleSaveToGoogleDrive = async (track: StudioTrack, format: "mp3" | "wav") => {
+    if (!track.audioBlob || isSavingToDrive) return;
+    setIsSavingToDrive(true);
+    setNotice(null);
+    try {
+      const token = await obtainWorkspaceToken();
+      if (!token) {
+        setNotice({ type: "error", text: "Sign in with Google to save masters to Google Drive." });
+        return;
+      }
+
+      let uploadBlob: Blob = track.audioBlob;
+      let mimeType = track.mimeType || "audio/mpeg";
+      let filename = `${sanitizeFilename(track.title)}-master.${mimeType.includes("wav") ? "wav" : "mp3"}`;
+
+      if (format === "wav") {
+        uploadBlob = await studioAudio.renderMixedWav(
+          track.audioBlob,
+          {
+            ...mixer,
+            rainLevel: foleyEnabled ? mixer.rainLevel : 0,
+            vinylLevel: foleyEnabled ? mixer.vinylLevel : 0,
+            cafeLevel: foleyEnabled ? mixer.cafeLevel : 0,
+            fireplaceLevel: foleyEnabled ? mixer.fireplaceLevel : 0,
+            nightWindLevel: foleyEnabled ? mixer.nightWindLevel : 0,
+            softKeysLevel: foleyEnabled ? mixer.softKeysLevel : 0,
+          },
+          {
+            trimStartSec: track.trimStartSec || 0,
+            trimEndSec: track.trimEndSec > track.trimStartSec ? track.trimEndSec : track.durationSeconds || 30,
+            loopCrossfadeSec: track.loopCrossfadeSec || 0.35,
+          }
+        );
+        mimeType = "audio/wav";
+        filename = `${sanitizeFilename(track.title)}-mastered-loop.wav`;
+      }
+
+      const saved = await uploadBlobToGoogleDrive(uploadBlob, filename, mimeType, token);
+      setNotice({
+        type: "success",
+        text: `Saved "${saved.name}" to your Google Drive.`,
+      });
+    } catch (err) {
+      if (typeof err === "object" && err !== null && "code" in err && (err as { code?: string }).code === "TOKEN_EXPIRED") {
+        clearWorkspaceAccessToken();
+        setHasDriveToken(false);
+      }
+      setNotice({
+        type: "error",
+        text: err instanceof Error ? err.message : "Could not upload track to Google Drive.",
+      });
+    } finally {
+      setIsSavingToDrive(false);
+    }
   };
 
   // Pomodoro & Fullscreen Focus handlers
@@ -1193,9 +1952,11 @@ export default function App() {
     setPomodoroRunning(true);
 
     if (syncWithAudio && pomodoroPhase === "focus") {
-      if (activeTrack?.audioBlob && !isPlaying) {
+      if (activePlaybackSource === "stream" && activeStream && !isStreamPlaying) {
+        streamPlayerRef.current?.resume();
+      } else if (activeTrack?.audioBlob && !isPlaying) {
         void startTrackPlaybackAt(activeTrack.trimStartSec || 0);
-      } else if (!activeTrack?.audioBlob && !foleyEnabled) {
+      } else if (!activeTrack?.audioBlob && !activeStream && !foleyEnabled) {
         studioAudio.ensureContext();
         setFoleyEnabled(true);
       }
@@ -1225,6 +1986,17 @@ export default function App() {
     }
   };
 
+  const handleSetSleepMinutes = (minutes: number | null) => {
+    sleepTargetEndRef.current = minutes !== null ? Date.now() + minutes * 60 * 1000 : null;
+    sleepFadeTriggeredRef.current = false;
+    setSleepMinutes(minutes);
+    setSleepSecondsRemaining(minutes !== null ? minutes * 60 : null);
+    if (minutes === null) {
+      studioAudio.restoreMasterGain(mixer.isMuted);
+      streamPlayerRef.current?.setVolume(mixer.isMuted ? 0 : mixer.musicVolume);
+    }
+  };
+
   const handleEnterFullscreen = () => {
     setFullscreenFocusOpen(true);
     if (document.documentElement.requestFullscreen) {
@@ -1241,6 +2013,65 @@ export default function App() {
     }
   };
 
+  // Global Studio Keyboard Shortcuts (Space, M, L, B, F, Left/Right seek)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (exportModalOpen || e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (e.code === "Space") {
+        if (activePlaybackSource === "stream" && activeStream) {
+          e.preventDefault();
+          handleUnifiedTogglePlay();
+          return;
+        }
+        if (!activeTrack?.audioBlob) return;
+        e.preventDefault();
+        handleTogglePlay();
+      } else if (e.code === "KeyM") {
+        e.preventDefault();
+        setMixer((prev) => ({ ...prev, isMuted: !prev.isMuted }));
+      } else if (e.code === "KeyL") {
+        e.preventDefault();
+        setMixer((prev) => ({ ...prev, isLooping: !prev.isLooping }));
+      } else if (e.code === "KeyB") {
+        e.preventDefault();
+        setMixer((prev) => ({ ...prev, fxBypassed: !prev.fxBypassed }));
+      } else if (e.code === "KeyF") {
+        e.preventDefault();
+        if (fullscreenFocusOpen) {
+          handleExitFullscreen();
+        } else {
+          handleEnterFullscreen();
+        }
+      } else if (e.code === "ArrowLeft" || e.code === "ArrowRight") {
+        const delta = e.code === "ArrowRight" ? 5 : -5;
+        if (activePlaybackSource === "stream" && activeStream && streamDuration > 0) {
+          e.preventDefault();
+          const nextSec = Math.max(0, Math.min(streamDuration, streamCurrentTime + delta));
+          streamPlayerRef.current?.seekTo(nextSec);
+          return;
+        }
+        if (!activeTrack?.audioBlob || !duration) return;
+        e.preventDefault();
+        const nextSec = Math.max(0, Math.min(duration, currentTime + delta));
+        handleSeek(nextSec / duration);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
+
   const openExportModalForTrack = (track: StudioTrack, tab: "audio" | "video" | "license") => {
     setExportTargetTrackId(track.id);
     setExportModalTab(tab);
@@ -1256,8 +2087,17 @@ export default function App() {
       mixer.nightWindLevel > 0 ||
       mixer.softKeysLevel > 0);
 
+  const miniPlayerVisible =
+    (activePlaybackSource === "stream" && Boolean(activeStream)) ||
+    (activePlaybackSource === "amberreel" && Boolean(activeTrack)) ||
+    queue.length > 0;
+
+  const unifiedPlaying = activePlaybackSource === "stream" ? isStreamPlaying : isPlaying;
+  const unifiedCurrentTime = activePlaybackSource === "stream" ? streamCurrentTime : currentTime;
+  const unifiedDuration = activePlaybackSource === "stream" ? streamDuration : duration;
+
   return (
-    <div className="min-h-screen bg-[#121110] text-[#F3EFE8] flex flex-col">
+    <div className={`min-h-screen bg-[#121110] text-[#F3EFE8] flex flex-col ${miniPlayerVisible ? "pb-20" : ""}`}>
       {/* Dual HTML audio decks routed through Web Audio Mastering & Crossfade Graph */}
       <audio
         ref={deckARef}
@@ -1271,6 +2111,7 @@ export default function App() {
         onEnded={() => {
           if (studioAudio.getActiveDeckName() !== "A") return;
           if (isRadioRunning) void triggerRadioNext();
+          else if (!mixer.isLooping && queueRef.current.length > 1) handleQueueNext();
           else if (!mixer.isLooping) setIsPlaying(false);
         }}
       />
@@ -1286,6 +2127,7 @@ export default function App() {
         onEnded={() => {
           if (studioAudio.getActiveDeckName() !== "B") return;
           if (isRadioRunning) void triggerRadioNext();
+          else if (!mixer.isLooping && queueRef.current.length > 1) handleQueueNext();
           else if (!mixer.isLooping) setIsPlaying(false);
         }}
       />
@@ -1295,6 +2137,7 @@ export default function App() {
         onChangeView={setActiveView}
         trackCount={tracks.length}
         isRadioActive={isRadioRunning}
+        isStreamActive={activePlaybackSource === "stream" && isStreamPlaying}
         hasActiveTrack={Boolean(activeTrack)}
         onPrimaryAction={() => {
           if (activeTrack) {
@@ -1306,12 +2149,40 @@ export default function App() {
         }}
       />
 
+      {/* Persistent Stream Player Host (stays mounted across views so Video/YouTube/Spotify/SoundCloud/Radio never drop audio) */}
+      <StreamPlayerHost
+        ref={streamPlayerRef}
+        activeStream={activeStream}
+        volume={mixer.musicVolume}
+        isMuted={mixer.isMuted}
+        spotifyConnected={spotifyStatus.connected}
+        spotifyProduct={spotifyStatus.product}
+        showVisualStage={activeView === "stream"}
+        onPlayingChange={setIsStreamPlaying}
+        onProgress={(cur, dur) => {
+          setStreamCurrentTime(cur);
+          if (dur > 0) setStreamDuration(dur);
+        }}
+        onStreamEnded={() => {
+          if (queueRef.current.length > 1) {
+            handleQueueNext();
+          }
+        }}
+        onToggleMute={() => setMixer((prev) => ({ ...prev, isMuted: !prev.isMuted }))}
+        onOpenAnalogDeck={() => {
+          setActiveView("studio");
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        }}
+        onError={(message) => setNotice({ type: "error", text: message })}
+      />
+
       <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 py-6 sm:px-6 lg:px-8 space-y-5">
-        {/* Cloud Sync Status Strip */}
+        {/* Cloud Sync & Google Picker Status Strip */}
         <CloudSyncBar
           userDisplayName={cloudUser?.displayName || cloudUser?.email || null}
           userEmail={cloudUser?.email || null}
           syncStatus={syncStatus}
+          hasDriveToken={hasDriveToken}
           syncedTrackCount={tracks.filter((t) => t.syncedToCloud).length}
           playlistCount={playlists.length}
           isSigningIn={isSigningIn}
@@ -1363,6 +2234,7 @@ export default function App() {
               instrumentalOnly={instrumentalOnly}
               sceneAttachment={sceneAttachment}
               isAnalyzingScene={isAnalyzingScene}
+              isPickingDriveScene={isPickingDriveScene}
               isGenerating={isGenerating}
               generationProgressLabel={generationProgressLabel}
               generationElapsedSec={generationElapsedSec}
@@ -1377,11 +2249,13 @@ export default function App() {
               onChangeTitleHint={setTitleHint}
               onToggleInstrumentalOnly={() => setInstrumentalOnly((v) => !v)}
               onUploadSceneFile={handleUploadSceneFile}
+              onPickDriveScene={() => void handlePickDriveScene()}
               onSelectCuratedScene={handleSelectCuratedScene}
               onRemoveScene={() => setSceneAttachment(null)}
               onReanalyzeScene={() => {
                 if (sceneAttachment) void runSceneAnalysis(sceneAttachment);
               }}
+              onSurpriseRecipe={handleSurpriseRecipe}
               onGenerate={handleGenerate}
             />
 
@@ -1420,6 +2294,12 @@ export default function App() {
               <FoleyMixer
                 settings={mixer}
                 foleyEnabled={foleyEnabled}
+                isMediaPlaying={unifiedPlaying}
+                hasPlayableMedia={
+                  activePlaybackSource === "stream" ? Boolean(activeStream) : Boolean(activeTrack?.audioBlob)
+                }
+                mediaLabel={activePlaybackSource === "stream" ? "Stream" : "Tape"}
+                onToggleMediaPlay={handleUnifiedTogglePlay}
                 onToggleFoley={() => {
                   studioAudio.ensureContext();
                   setFoleyEnabled((prev) => !prev);
@@ -1447,12 +2327,16 @@ export default function App() {
                 activeTrackId={activeTrackId}
                 isPlaying={isPlaying}
                 compact
+                isPickingDriveAudio={isPickingDriveAudio}
                 onSelectTrack={handleSelectTrackFromLibrary}
                 onToggleFavorite={handleToggleFavorite}
                 onDeleteTrack={handleDeleteTrack}
+                onLoadRecipe={handleLoadTrackRecipe}
                 onOpenExportForTrack={openExportModalForTrack}
                 onRerenderCloudTrack={handleRerenderCloudTrack}
                 onImportLocalAudio={handleImportLocalAudio}
+                onPickDriveAudio={() => void handlePickDriveAudio()}
+                onAddTrackToQueue={handleAddTrackToQueue}
                 onViewAll={() => setActiveView("library")}
               />
             </div>
@@ -1466,12 +2350,16 @@ export default function App() {
               tracks={tracks}
               activeTrackId={activeTrackId}
               isPlaying={isPlaying}
+              isPickingDriveAudio={isPickingDriveAudio}
               onSelectTrack={handleSelectTrackFromLibrary}
               onToggleFavorite={handleToggleFavorite}
               onDeleteTrack={handleDeleteTrack}
+              onLoadRecipe={handleLoadTrackRecipe}
               onOpenExportForTrack={openExportModalForTrack}
               onRerenderCloudTrack={handleRerenderCloudTrack}
               onImportLocalAudio={handleImportLocalAudio}
+              onPickDriveAudio={() => void handlePickDriveAudio()}
+              onAddTrackToQueue={handleAddTrackToQueue}
             />
           </div>
         )}
@@ -1491,6 +2379,55 @@ export default function App() {
             onStartStopRadio={handleStartStopRadio}
             onSkipNextRadio={() => void triggerRadioNext()}
           />
+        )}
+
+        {/* STREAM HUB VIEW (HTML5 VIDEO, DAILYMOTION, YOUTUBE MUSIC, SPOTIFY, SOUNDCLOUD, ANALOG-DSP RADIO + LIVE FOLEY LAYERING) */}
+        {activeView === "stream" && (
+          <div className="space-y-6">
+            <StreamHub
+              activeStream={activeStream}
+              isStreamPlaying={isStreamPlaying}
+              savedStreams={savedStreams}
+              youtubeConfigured={youtubeConfigured}
+              spotifyStatus={spotifyStatus}
+              spotifyPlaylists={spotifyPlaylists}
+              isConnectingSpotify={isConnectingSpotify}
+              onPlayStream={(item) => handlePlayStream(item)}
+              onImportLocalVideo={handleImportLocalVideo}
+              onAddToQueue={handleAddStreamToQueue}
+              onSaveStream={handleSaveStream}
+              onDeleteSavedStream={handleDeleteSavedStream}
+              onConnectSpotify={() => void handleConnectSpotify()}
+              onDisconnectSpotify={() => void handleDisconnectSpotify()}
+              onOpenAnalogDeck={() => {
+                setActiveView("studio");
+                window.scrollTo({ top: 0, behavior: "smooth" });
+              }}
+              onNotice={(type, text) => setNotice({ type, text })}
+            />
+
+            <FoleyMixer
+              settings={mixer}
+              foleyEnabled={foleyEnabled}
+              isMediaPlaying={unifiedPlaying}
+              hasPlayableMedia={
+                activePlaybackSource === "stream" ? Boolean(activeStream) : Boolean(activeTrack?.audioBlob)
+              }
+              mediaLabel={
+                activePlaybackSource === "stream"
+                  ? activeStream?.kind === "video"
+                    ? "Video"
+                    : "Stream"
+                  : "Tape"
+              }
+              onToggleMediaPlay={handleUnifiedTogglePlay}
+              onToggleFoley={() => {
+                studioAudio.ensureContext();
+                setFoleyEnabled((prev) => !prev);
+              }}
+              onChange={(patch) => setMixer((prev) => ({ ...prev, ...patch }))}
+            />
+          </div>
         )}
 
         {/* DEDICATED FOCUS ROOM VIEW */}
@@ -1546,6 +2483,12 @@ export default function App() {
             <FoleyMixer
               settings={mixer}
               foleyEnabled={foleyEnabled}
+              isMediaPlaying={unifiedPlaying}
+              hasPlayableMedia={
+                activePlaybackSource === "stream" ? Boolean(activeStream) : Boolean(activeTrack?.audioBlob)
+              }
+              mediaLabel={activePlaybackSource === "stream" ? "Stream" : "Tape"}
+              onToggleMediaPlay={handleUnifiedTogglePlay}
               onToggleFoley={() => {
                 studioAudio.ensureContext();
                 setFoleyEnabled((prev) => !prev);
@@ -1556,16 +2499,18 @@ export default function App() {
         )}
       </main>
 
-      {/* Export Studio Modal (MP3, Mastered WAV, Looping Video, License Card) */}
+      {/* Export Studio Modal (MP3, Mastered WAV, Looping Video, License Card, Google Drive Save) */}
       <ExportStudioModal
         isOpen={exportModalOpen}
         initialTab={exportModalTab}
         track={exportTargetTrack}
         defaultCreatorName={cloudUser?.displayName || "AmberReel Creator"}
         isExportingWav={isExportingWav}
+        isSavingToDrive={isSavingToDrive}
         onClose={() => setExportModalOpen(false)}
         onExportMp3={handleExportMp3}
         onExportMixedWav={handleExportMixedWav}
+        onSaveToGoogleDrive={handleSaveToGoogleDrive}
         onStartPlaybackAt={async (sec) => {
           if (exportTargetTrack && exportTargetTrack.id !== activeTrackId) {
             setActiveTrackId(exportTargetTrack.id);
@@ -1581,29 +2526,71 @@ export default function App() {
       <FullscreenFocusOverlay
         isOpen={fullscreenFocusOpen}
         track={activeTrack}
+        activeSource={activePlaybackSource}
+        activeStream={activeStream}
         peaks={peaks}
-        progress={duration > 0 ? Math.min(1, currentTime / duration) : 0}
-        isPlaying={isPlaying}
+        progress={unifiedDuration > 0 ? Math.min(1, unifiedCurrentTime / unifiedDuration) : 0}
+        isPlaying={unifiedPlaying}
         foleyEnabled={anyFoleyActive}
         phase={pomodoroPhase}
         secondsRemaining={secondsRemaining}
         isTimerRunning={pomodoroRunning}
+        sleepMinutes={sleepMinutes}
+        sleepSecondsRemaining={sleepSecondsRemaining}
         onClose={handleExitFullscreen}
         onSelectPhase={handleSelectPomodoroPhase}
         onToggleTimer={handleTogglePomodoroRun}
         onResetTimer={handleResetPomodoro}
-        onTogglePlay={handleTogglePlay}
+        onSetSleepMinutes={handleSetSleepMinutes}
+        onTogglePlay={handleUnifiedTogglePlay}
         onToggleFoley={() => {
           studioAudio.ensureContext();
           setFoleyEnabled((prev) => !prev);
         }}
-        onSeek={handleSeek}
+        onSeek={handleUnifiedSeek}
+      />
+
+      {/* Persistent Bottom Mini-Player & Unified Up Next Queue */}
+      <BottomMiniPlayer
+        activeSource={activePlaybackSource}
+        activeTrack={activeTrack}
+        activeStream={activeStream}
+        isPlaying={unifiedPlaying}
+        currentTime={unifiedCurrentTime}
+        duration={unifiedDuration}
+        volume={mixer.musicVolume}
+        isMuted={mixer.isMuted}
+        foleyEnabled={anyFoleyActive}
+        queue={queue}
+        queueIndex={queueIndex}
+        onTogglePlay={handleUnifiedTogglePlay}
+        onPrev={handleQueuePrev}
+        onNext={handleQueueNext}
+        onSeek={handleUnifiedSeek}
+        onChangeVolume={(vol) => setMixer((prev) => ({ ...prev, musicVolume: vol, isMuted: vol === 0 }))}
+        onToggleMute={() => setMixer((prev) => ({ ...prev, isMuted: !prev.isMuted }))}
+        onToggleFoley={() => {
+          studioAudio.ensureContext();
+          setFoleyEnabled((prev) => !prev);
+        }}
+        onJumpToQueueIndex={handleJumpToQueueIndex}
+        onMoveQueueItem={handleMoveQueueItem}
+        onRemoveQueueItem={handleRemoveQueueItem}
+        onShuffleQueue={handleShuffleQueue}
+        onClearQueue={handleClearQueue}
+        onAddCurrentTrackToQueue={() => {
+          if (activeTrack) handleAddTrackToQueue(activeTrack);
+        }}
+        onOpenSourceView={() => {
+          setActiveView(activePlaybackSource === "stream" ? "stream" : "studio");
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        }}
       />
 
       <footer className="mt-8 border-t border-[#F3EFE8]/[0.06] py-5">
         <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-4 px-4 text-xs text-[#9A9286] sm:px-6 lg:px-8">
-          <span>AmberReel Pro Studio · Analog Mastering, Study Radio &amp; Royalty-Free Exports</span>
-          <span>6-channel ambient foley · Firebase cloud sync · Local IndexedDB tape archive</span>
+          <span>AmberReel Pro Studio · Analog Mastering, Stream Hub &amp; Royalty-Free Exports</span>
+          <span>Shortcuts: Space Play · B FX Bypass · L Loop · M Mute · F Focus · ←/→ Seek</span>
         </div>
       </footer>
     </div>

@@ -247,6 +247,79 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "StreamItem": {
+      "title": "StreamItem",
+      "description": "Cloud-saved external streaming playlist, track, or direct internet radio station.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "source": {
+          "type": "string",
+          "enum": ["youtube", "spotify", "soundcloud", "radio", "video", "dailymotion", "vimeo", "peertube"]
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["track", "playlist", "station", "video"]
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "subtitle": {
+          "type": "string",
+          "maxLength": 140
+        },
+        "url": {
+          "type": "string",
+          "minLength": 10,
+          "maxLength": 500,
+          "pattern": "^https://.+"
+        },
+        "externalId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "artworkUrl": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "durationSeconds": {
+          "type": "number"
+        },
+        "isFavorite": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "source",
+        "kind",
+        "title",
+        "subtitle",
+        "url",
+        "externalId",
+        "artworkUrl",
+        "durationSeconds",
+        "isFavorite",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -261,6 +334,10 @@
     "/users/{userId}/playlists/{playlistId}": {
       "schema": { "$ref": "#/entities/StudyPlaylist" },
       "description": "Owner-scoped continuous Study Radio playlists."
+    },
+    "/users/{userId}/streamItems/{itemId}": {
+      "schema": { "$ref": "#/entities/StreamItem" },
+      "description": "Owner-scoped saved YouTube, Spotify, SoundCloud, and live radio streaming items."
     }
   }
 }

@@ -1,4 +1,4 @@
-import { CloudRain, Coffee, Disc3, Flame, Keyboard, Volume2, Wind } from "lucide-react";
+import { CloudRain, Coffee, Disc3, Flame, Keyboard, Pause, Play, Volume2, Wind } from "lucide-react";
 import { FOLEY_PRESETS } from "../data/studioPresets";
 import type { MixerSettings } from "../types/studio";
 
@@ -7,9 +7,37 @@ interface FoleyMixerProps {
   foleyEnabled: boolean;
   onToggleFoley: () => void;
   onChange: (patch: Partial<MixerSettings>) => void;
+  isMediaPlaying?: boolean;
+  hasPlayableMedia?: boolean;
+  mediaLabel?: string;
+  onToggleMediaPlay?: () => void;
 }
 
-export function FoleyMixer({ settings, foleyEnabled, onToggleFoley, onChange }: FoleyMixerProps) {
+export function FoleyMixer({
+  settings,
+  foleyEnabled,
+  onToggleFoley,
+  onChange,
+  isMediaPlaying = false,
+  hasPlayableMedia = false,
+  mediaLabel = "Audio",
+  onToggleMediaPlay,
+}: FoleyMixerProps) {
+  const anyFaderUp =
+    settings.rainLevel > 0 ||
+    settings.vinylLevel > 0 ||
+    settings.cafeLevel > 0 ||
+    settings.fireplaceLevel > 0 ||
+    settings.nightWindLevel > 0 ||
+    settings.softKeysLevel > 0;
+
+  const handlePlayPauseAmbience = () => {
+    if (!foleyEnabled && !anyFaderUp) {
+      onChange({ rainLevel: 28, vinylLevel: 32 });
+    }
+    onToggleFoley();
+  };
+
   const applyPreset = (preset: (typeof FOLEY_PRESETS)[number]) => {
     onChange({
       rainLevel: preset.rain,
@@ -53,21 +81,59 @@ export function FoleyMixer({ settings, foleyEnabled, onToggleFoley, onChange }: 
         <div>
           <h2 className="font-display text-base font-semibold text-[#F3EFE8]">Ambient Foley Mixer</h2>
           <p className="mt-0.5 text-xs text-[#9A9286]">
-            6 real-time procedural studio channels mixed live and baked into WAV and Video exports.
+            6 real-time procedural studio channels mixed live over tapes, streams, and videos.
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onToggleFoley}
-          className={`h-9 rounded-lg border px-3 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#E59A3C] ${
-            foleyEnabled
-              ? "border-[#E59A3C]/50 bg-[#E59A3C]/15 text-[#F0AE52]"
-              : "border-[#F3EFE8]/[0.1] bg-[#23211E] text-[#9A9286] hover:text-[#F3EFE8]"
-          }`}
-        >
-          {foleyEnabled ? "Ambience Active" : "Ambience Muted"}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handlePlayPauseAmbience}
+            aria-pressed={foleyEnabled}
+            className={`inline-flex h-10 items-center gap-2 rounded-lg border px-3.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#E59A3C] ${
+              foleyEnabled
+                ? "border-[#E59A3C] bg-[#E59A3C] text-[#121110] hover:bg-[#F0AE52]"
+                : "border-[#E59A3C]/45 bg-[#E59A3C]/12 text-[#F0AE52] hover:bg-[#E59A3C]/22"
+            }`}
+          >
+            {foleyEnabled ? (
+              <>
+                <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Pause Ambience</span>
+              </>
+            ) : (
+              <>
+                <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Play Ambience</span>
+              </>
+            )}
+          </button>
+
+          {hasPlayableMedia && onToggleMediaPlay && (
+            <button
+              type="button"
+              onClick={onToggleMediaPlay}
+              aria-pressed={isMediaPlaying}
+              className={`inline-flex h-10 items-center gap-2 rounded-lg border px-3.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#E59A3C] ${
+                isMediaPlaying
+                  ? "border-[#F3EFE8]/25 bg-[#23211E] text-[#F3EFE8] hover:border-[#E59A3C]/60"
+                  : "border-[#F3EFE8]/[0.12] bg-[#121110] text-[#F3EFE8] hover:border-[#E59A3C]/60"
+              }`}
+            >
+              {isMediaPlaying ? (
+                <>
+                  <Pause className="h-3.5 w-3.5 text-[#E59A3C]" aria-hidden="true" />
+                  <span>Pause {mediaLabel}</span>
+                </>
+              ) : (
+                <>
+                  <Play className="h-3.5 w-3.5 text-[#E59A3C]" aria-hidden="true" />
+                  <span>Play {mediaLabel}</span>
+                </>
+              )}
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Soundscape Preset Strip */}

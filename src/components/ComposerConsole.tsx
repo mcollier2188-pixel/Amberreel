@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { ImagePlus, Loader2, Minus, Plus, RefreshCw, Sparkles, X } from "lucide-react";
+import { FolderOpen, ImagePlus, Loader2, Minus, Plus, RefreshCw, Shuffle, Sparkles, X } from "lucide-react";
 import { CURATED_SCENES, INSTRUMENT_OPTIONS, MOOD_PRESETS } from "../data/studioPresets";
 import type { CuratedScene, SceneImageAttachment, TrackLengthMode } from "../types/studio";
 
@@ -15,6 +15,7 @@ interface ComposerConsoleProps {
   instrumentalOnly: boolean;
   sceneAttachment: SceneImageAttachment | null;
   isAnalyzingScene: boolean;
+  isPickingDriveScene: boolean;
   isGenerating: boolean;
   generationProgressLabel: string;
   generationElapsedSec: number;
@@ -29,9 +30,11 @@ interface ComposerConsoleProps {
   onChangeTitleHint: (value: string) => void;
   onToggleInstrumentalOnly: () => void;
   onUploadSceneFile: (file: File) => void;
+  onPickDriveScene: () => void;
   onSelectCuratedScene: (scene: CuratedScene) => void;
   onRemoveScene: () => void;
   onReanalyzeScene: () => void;
+  onSurpriseRecipe: () => void;
   onGenerate: () => void;
 }
 
@@ -54,6 +57,7 @@ export function ComposerConsole({
   instrumentalOnly,
   sceneAttachment,
   isAnalyzingScene,
+  isPickingDriveScene,
   isGenerating,
   generationProgressLabel,
   generationElapsedSec,
@@ -68,14 +72,44 @@ export function ComposerConsole({
   onChangeTitleHint,
   onToggleInstrumentalOnly,
   onUploadSceneFile,
+  onPickDriveScene,
   onSelectCuratedScene,
   onRemoveScene,
   onReanalyzeScene,
+  onSurpriseRecipe,
   onGenerate,
 }: ComposerConsoleProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const tapTimestampsRef = useRef<number[]>([]);
+  const [tapPulse, setTapPulse] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [brokenThumbs, setBrokenThumbs] = useState<Record<string, boolean>>({});
+
+  const handleTapTempo = () => {
+    const now = performance.now();
+    const recent = tapTimestampsRef.current;
+    if (recent.length > 0 && now - recent[recent.length - 1] > 2000) {
+      tapTimestampsRef.current = [now];
+    } else {
+      tapTimestampsRef.current = [...recent.slice(-4), now];
+    }
+
+    setTapPulse(true);
+    window.setTimeout(() => setTapPulse(false), 140);
+
+    const taps = tapTimestampsRef.current;
+    if (taps.length >= 2) {
+      let intervalSum = 0;
+      for (let i = 1; i < taps.length; i++) {
+        intervalSum += taps[i] - taps[i - 1];
+      }
+      const avgMs = intervalSum / (taps.length - 1);
+      if (avgMs > 0) {
+        const computedBpm = Math.round(60000 / avgMs);
+        onChangeBpm(Math.max(60, Math.min(120, computedBpm)));
+      }
+    }
+  };
 
   const handleFiles = (files: FileList | null) => {
     const file = files?.[0];
@@ -90,7 +124,18 @@ export function ComposerConsole({
     >
       {/* Header + Format Segmented Control */}
       <div className="pb-4 border-b border-[#F3EFE8]/[0.07]">
-        <h1 className="font-display text-xl font-semibold text-[#F3EFE8]">Compose Tape</h1>
+        <div className="flex items-center justify-between gap-2">
+          <h1 className="font-display text-xl font-semibold text-[#F3EFE8]">Compose Tape</h1>
+          <button
+            type="button"
+            onClick={onSurpriseRecipe}
+            title="Randomize mood, tempo, instruments & ambient foley"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[#F3EFE8]/[0.1] bg-[#121110] px-2.5 text-xs font-medium text-[#F0AE52] transition-colors hover:border-[#E59A3C]/50 hover:bg-[#23211E] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#E59A3C]"
+          >
+            <Shuffle className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Surprise</span>
+          </button>
+        </div>
         <p className="mt-1 text-xs leading-relaxed text-[#9A9286]">
           Dial in mood, tempo, instruments, and A/B/C takes—or drop a scene photo—to generate royalty-free masters.
         </p>
@@ -220,6 +265,19 @@ export function ComposerConsole({
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
+
+          <button
+            type="button"
+            onClick={handleTapTempo}
+            title="Tap rhythmically to set BPM (60–120)"
+            className={`h-8 shrink-0 rounded-md border px-2.5 font-mono text-[11px] font-semibold tracking-wider uppercase transition-colors whitespace-nowrap cursor-pointer focus-visible:outline-2 focus-visible:outline-[#E59A3C] ${
+              tapPulse
+                ? "border-[#E59A3C] bg-[#E59A3C]/25 text-[#F0AE52]"
+                : "border-[#F3EFE8]/[0.1] bg-[#121110] text-[#9A9286] hover:border-[#E59A3C]/50 hover:text-[#F3EFE8]"
+            }`}
+          >
+            Tap
+          </button>
         </div>
       </div>
 
@@ -339,6 +397,20 @@ export function ComposerConsole({
             </span>
           </button>
         )}
+
+        <button
+          type="button"
+          disabled={isPickingDriveScene || isAnalyzingScene}
+          onClick={onPickDriveScene}
+          className="mt-2.5 flex h-9 w-full items-center justify-center gap-2 rounded-lg border border-[#E59A3C]/40 bg-[#E59A3C]/10 px-3 text-xs font-medium text-[#F0AE52] transition-colors hover:bg-[#E59A3C]/20 disabled:opacity-60 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#E59A3C]"
+        >
+          {isPickingDriveScene ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+          ) : (
+            <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+          )}
+          <span>{isPickingDriveScene ? "Loading photo from Drive..." : "Pick Scene from Google Drive"}</span>
+        </button>
 
         <div className="mt-3">
           <div className="mb-2 text-[11px] text-[#9A9286]">Or load a starter studio scene</div>

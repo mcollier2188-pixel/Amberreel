@@ -214,6 +214,51 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidStreamItem(data, userId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'source',
+        'kind',
+        'title',
+        'subtitle',
+        'url',
+        'externalId',
+        'artworkUrl',
+        'durationSeconds',
+        'isFavorite',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'source',
+        'kind',
+        'title',
+        'subtitle',
+        'url',
+        'externalId',
+        'artworkUrl',
+        'durationSeconds',
+        'isFavorite',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == request.auth.uid
+      && data.ownerId == userId
+      && data.source in ['youtube', 'spotify', 'soundcloud', 'radio', 'video', 'dailymotion', 'vimeo', 'peertube']
+      && data.kind in ['track', 'playlist', 'station', 'video']
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+      && data.subtitle is string && data.subtitle.size() <= 140
+      && data.url is string && data.url.size() >= 10 && data.url.size() <= 500 && data.url.matches('^https://.+')
+      && data.externalId is string && data.externalId.size() >= 1 && data.externalId.size() <= 200
+      && data.artworkUrl is string && data.artworkUrl.size() <= 500 && (data.artworkUrl == '' || data.artworkUrl.matches('^https://.+'))
+      && data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 86400
+      && data.isFavorite is bool
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
     // Collection 1: User Studio Profiles
     match /users/{userId} {
       allow get: if isVerifiedOwner(userId) && isValidId(userId);
@@ -362,6 +407,52 @@ service cloud.firestore {
         allow delete: if isVerifiedOwner(userId)
           && isValidId(userId)
           && isValidId(playlistId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      // Collection 4: Owner-Scoped Saved Streaming Playlists & Stations (Master Gate Enforced)
+      match /streamItems/{itemId} {
+        allow get: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(itemId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isVerifiedOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(itemId)
+          && isValidStreamItem(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(itemId)
+          && isValidStreamItem(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().source == existing().source
+          && incoming().kind == existing().kind
+          && incoming().url == existing().url
+          && incoming().externalId == existing().externalId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'subtitle',
+              'artworkUrl',
+              'isFavorite',
+              'updatedAt'
+            ])
+          );
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(itemId)
           && existing().ownerId == request.auth.uid;
       }
     }

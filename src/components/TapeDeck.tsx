@@ -11,6 +11,7 @@ import {
   Pause,
   Pencil,
   Play,
+  Power,
   Repeat,
   RotateCcw,
   Scissors,
@@ -22,6 +23,7 @@ import {
 import { EQ_PRESETS, REVERB_SPACES } from "../data/studioPresets";
 import type { MasteringFxState, MixerSettings, StudioTrack } from "../types/studio";
 import { formatPreciseTimecode, formatTimecode } from "../lib/api";
+import { AnalogVuMeters } from "./AnalogVuMeters";
 import { WaveformVisualizer } from "./WaveformVisualizer";
 
 type DeckSubTab = "mastering" | "trim";
@@ -359,25 +361,35 @@ export function TapeDeck({
           </div>
         </div>
 
-        {/* Recessed Timecode Footer */}
-        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#F3EFE8]/[0.06] pt-3 text-xs">
-          <div className="font-mono text-[#F3EFE8] tabular-nums">
-            <span>{formatTimecode(currentTime)}</span>
-            <span className="mx-1.5 text-[#9A9286]">/</span>
-            <span className="text-[#9A9286]">{formatTimecode(effectiveDuration)}</span>
-          </div>
+        {/* Recessed Timecode & Stereo Analog VU Meters Footer */}
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-[#F3EFE8]/[0.06] pt-3 text-xs">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="font-mono text-[#F3EFE8] tabular-nums">
+              <span>{formatTimecode(currentTime)}</span>
+              <span className="mx-1.5 text-[#9A9286]">/</span>
+              <span className="text-[#9A9286]">{formatTimecode(effectiveDuration)}</span>
+            </div>
 
-          <div className="flex items-center gap-3 text-xs text-[#9A9286]">
-            <span>
+            <span aria-hidden="true" className="text-[#9A9286]/50">
+              ·
+            </span>
+
+            <span className="text-[#9A9286]">
               {hasPlayableAudio
                 ? `Loop ${formatPreciseTimecode(trimStart)} – ${formatPreciseTimecode(trimEnd)}`
                 : isFoleyPlaying
                   ? "Ambient foley active"
                   : "Tape deck idle"}
             </span>
-            <span aria-hidden="true">·</span>
+
+            <span aria-hidden="true" className="text-[#9A9286]/50">
+              ·
+            </span>
+
             <span className="font-mono tabular-nums text-[#F0AE52]">{mixer.playbackRate.toFixed(2)}x</span>
           </div>
+
+          <AnalogVuMeters active={(isPlaying || isFoleyPlaying) && !mixer.isMuted} />
         </div>
       </div>
 
@@ -498,22 +510,38 @@ export function TapeDeck({
           </div>
 
           {subTab === "mastering" && (
-            <div className="flex items-center gap-1 rounded-lg border border-[#F3EFE8]/[0.06] bg-[#121110] p-1">
-              {REVERB_SPACES.map((space) => {
-                const activeSpace = (mixer.fx.reverbSpace ?? "room") === space.id;
-                return (
-                  <button
-                    key={space.id}
-                    type="button"
-                    onClick={() => onChangeFx({ reverbSpace: space.id, eqPreset: "custom" })}
-                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      activeSpace ? "bg-[#23211E] text-[#F0AE52]" : "text-[#9A9286] hover:text-[#F3EFE8]"
-                    }`}
-                  >
-                    {space.label}
-                  </button>
-                );
-              })}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1 rounded-lg border border-[#F3EFE8]/[0.06] bg-[#121110] p-1">
+                {REVERB_SPACES.map((space) => {
+                  const activeSpace = (mixer.fx.reverbSpace ?? "room") === space.id;
+                  return (
+                    <button
+                      key={space.id}
+                      type="button"
+                      onClick={() => onChangeFx({ reverbSpace: space.id, eqPreset: "custom" })}
+                      className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        activeSpace ? "bg-[#23211E] text-[#F0AE52]" : "text-[#9A9286] hover:text-[#F3EFE8]"
+                      }`}
+                    >
+                      {space.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => onChangeMixer({ fxBypassed: !mixer.fxBypassed })}
+                title="A/B compare dry master vs analog FX chain (Shortcut: B)"
+                className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  mixer.fxBypassed
+                    ? "border-[#D65A5A]/50 bg-[#D65A5A]/15 text-[#F5B5B5]"
+                    : "border-[#E59A3C]/45 bg-[#E59A3C]/12 text-[#F0AE52]"
+                }`}
+              >
+                <Power className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{mixer.fxBypassed ? "FX Bypassed" : "FX Active"}</span>
+              </button>
             </div>
           )}
 

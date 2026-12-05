@@ -1,4 +1,5 @@
 import "dotenv/config";
+import crypto from "crypto";
 import express from "express";
 import type { Request, Response } from "express";
 import path from "path";
@@ -133,12 +134,991 @@ const VARIATION_CUES: Record<number, string> = {
   3: "Variation Take C: deeper warm sub-bass pocket, intimate muted harmonies, and dreamy late-night tape shimmer.",
 };
 
+const SPOTIFY_SCOPES = [
+  "streaming",
+  "user-read-private",
+  "user-read-email",
+  "user-read-playback-state",
+  "user-modify-playback-state",
+  "playlist-read-private",
+  "playlist-read-collaborative",
+].join(" ");
+
+interface SpotifySession {
+  accessToken: string;
+  refreshToken: string;
+  expiresAt: number;
+  displayName: string;
+  product: string;
+  email: string;
+}
+
+const spotifySessions = new Map<string, SpotifySession>();
+const spotifyOAuthStates = new Map<string, number>();
+
+function getAppBaseUrl(): string {
+  const raw = (process.env.APP_URL || "").trim().replace(/\/+$/, "");
+  if (raw && (raw.startsWith("https://") || raw.startsWith("http://"))) {
+    return raw;
+  }
+  return `http://localhost:${PORT}`;
+}
+
+function getSpotifyRedirectUri(): string {
+  return `${getAppBaseUrl()}/auth/spotify/callback`;
+}
+
+function isBlockedHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().trim();
+  if (!h || h === "localhost" || h.endsWith(".local") || h.endsWith(".internal") || h === "::1" || h.startsWith("[")) {
+    return true;
+  }
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (ipv4Match) {
+    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
+    if (
+      a === 10 ||
+      a === 127 ||
+      a === 0 ||
+      (a === 169 && b === 254) ||
+      (a === 192 && b === 168) ||
+      (a === 172 && b >= 16 && b <= 31)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseCookieHeader(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader) return null;
+  for (const part of cookieHeader.split(";")) {
+    const [k, ...rest] = part.trim().split("=");
+    if (k === name) return decodeURIComponent(rest.join("="));
+  }
+  return null;
+}
+
+function getSpotifySessionId(req: Request): string | null {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith("Bearer ")) {
+    const token = authHeader.slice(7).trim();
+    if (token) return token;
+  }
+  return parseCookieHeader(req.headers.cookie, "amberreel_sp_sid");
+}
+
+async function getValidSpotifySession(req: Request): Promise<{ sid: string; session: SpotifySession } | null> {
+  const sid = getSpotifySessionId(req);
+  if (!sid) return null;
+  const session = spotifySessions.get(sid);
+  if (!session) return null;
+
+  if (Date.now() < session.expiresAt - 60_000) {
+    return { sid, session };
+  }
+
+  const clientId = process.env.SPOTIFY_CLIENT_ID;
+  const clientSecret = process.env.SPOTIFY_CLIENT_SECRET;
+  if (!clientId || !clientSecret || !session.refreshToken) {
+    spotifySessions.delete(sid);
+    return null;
+  }
+
+  try {
+    const basic = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
+    const tokenRes = await fetch("https://accounts.spotify.com/api/token", {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${basic}`,
+        "Content-Type": "application/x-www-form-urlencoded",
+      },
+      body: new URLSearchParams({
+        grant_type: "refresh_token",
+        refresh_token: session.refreshToken,
+      }),
+    });
+    if (!tokenRes.ok) {
+      spotifySessions.delete(sid);
+      return null;
+    }
+    const refreshed = (await tokenRes.json()) as {
+      access_token: string;
+      expires_in: number;
+      refresh_token?: string;
+    };
+    session.accessToken = refreshed.access_token;
+    session.expiresAt = Date.now() + (refreshed.expires_in || 3600) * 1000;
+    if (refreshed.refresh_token) {
+      session.refreshToken = refreshed.refresh_token;
+    }
+    return { sid, session };
+  } catch {
+    return null;
+  }
+}
+
 async function startServer() {
   const app = express();
+  app.set("trust proxy", 1);
   app.use(express.json({ limit: "20mb" }));
 
   app.get("/api/health", (_req: Request, res: Response) => {
-    res.json({ ok: true, hasApiKey: Boolean(process.env.GEMINI_API_KEY) });
+    res.json({
+      ok: true,
+      hasApiKey: Boolean(process.env.GEMINI_API_KEY),
+      hasYouTubeKey: Boolean(process.env.YOUTUBE_API_KEY),
+      hasSpotifyConfig: Boolean(process.env.SPOTIFY_CLIENT_ID && process.env.SPOTIFY_CLIENT_SECRET),
+    });
+  });
+
+  // Safe Universal Streaming URL Resolver (YouTube, YouTube Music, Spotify, SoundCloud, Direct HTTPS Radio)
+  app.post("/api/streams/resolve", async (req: Request, res: Response) => {
+    try {
+      const rawUrl = String((req.body as { url?: string } | undefined)?.url || "").trim();
+      if (!rawUrl || rawUrl.length > 500) {
+        res.status(400).json({ error: "Please paste a valid HTTPS streaming link." });
+        return;
+      }
+
+      let parsed: URL;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        res.status(400).json({ error: "That link does not look like a valid URL." });
+        return;
+      }
+
+      if (parsed.protocol !== "https:" || isBlockedHost(parsed.hostname)) {
+        res.status(400).json({ error: "Only public HTTPS streaming links are supported." });
+        return;
+      }
+
+      const host = parsed.hostname.toLowerCase();
+
+      // 1. YouTube & YouTube Music
+      if (
+        host === "youtube.com" ||
+        host === "www.youtube.com" ||
+        host === "m.youtube.com" ||
+        host === "music.youtube.com" ||
+        host === "youtu.be"
+      ) {
+        const listId = parsed.searchParams.get("list")?.trim() || "";
+        let videoId = parsed.searchParams.get("v")?.trim() || "";
+        if (!videoId && host === "youtu.be") {
+          videoId = parsed.pathname.replace(/^\/+/, "").split("/")[0] || "";
+        }
+        if (!videoId && parsed.pathname.startsWith("/shorts/")) {
+          videoId = parsed.pathname.split("/")[2] || "";
+        }
+
+        const isPlaylist = Boolean(listId && /^[a-zA-Z0-9_-]{10,64}$/.test(listId) && !videoId);
+        const isValidVideo = Boolean(videoId && /^[a-zA-Z0-9_-]{6,32}$/.test(videoId));
+
+        if (!isPlaylist && !isValidVideo) {
+          res.status(400).json({
+            error: "Paste a YouTube / YouTube Music song link (watch?v=...) or playlist link (playlist?list=...).",
+          });
+          return;
+        }
+
+        const canonicalUrl = isPlaylist
+          ? `https://www.youtube.com/playlist?list=${encodeURIComponent(listId)}`
+          : `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
+
+        let title = isPlaylist ? "YouTube Music Playlist" : "YouTube Track";
+        let subtitle = host === "music.youtube.com" ? "YouTube Music" : "YouTube";
+        let artworkUrl = isValidVideo ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : "";
+
+        try {
+          const oembedRes = await fetch(
+            `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(canonicalUrl)}`
+          );
+          if (oembedRes.ok) {
+            const meta = (await oembedRes.json()) as {
+              title?: string;
+              author_name?: string;
+              thumbnail_url?: string;
+            };
+            if (meta.title) title = meta.title.slice(0, 140);
+            if (meta.author_name) subtitle = `${meta.author_name.slice(0, 90)} · YouTube`;
+            if (meta.thumbnail_url && meta.thumbnail_url.startsWith("https://")) {
+              artworkUrl = meta.thumbnail_url;
+            }
+          }
+        } catch {
+          // Graceful fallback to extracted ID metadata
+        }
+
+        res.json({
+          source: "youtube",
+          kind: isPlaylist ? "playlist" : "track",
+          title,
+          subtitle,
+          url: canonicalUrl,
+          externalId: isPlaylist ? listId : videoId,
+          artworkUrl,
+          durationSeconds: 0,
+        });
+        return;
+      }
+
+      // 2. Spotify Track / Playlist / Album
+      if (host === "open.spotify.com") {
+        const match = /^\/(?:intl-[a-z]{2}\/)?(track|playlist|album)\/([a-zA-Z0-9]{10,32})/.exec(parsed.pathname);
+        if (!match) {
+          res.status(400).json({
+            error: "Paste an open.spotify.com track, album, or playlist link.",
+          });
+          return;
+        }
+        const spType = match[1];
+        const spId = match[2];
+        const canonicalUrl = `https://open.spotify.com/${spType}/${spId}`;
+
+        let title = `Spotify ${spType === "playlist" ? "Playlist" : spType === "album" ? "Album" : "Track"}`;
+        let subtitle = "Spotify";
+        let artworkUrl = "";
+
+        try {
+          const oembedRes = await fetch(
+            `https://open.spotify.com/oembed?url=${encodeURIComponent(canonicalUrl)}`
+          );
+          if (oembedRes.ok) {
+            const meta = (await oembedRes.json()) as {
+              title?: string;
+              provider_name?: string;
+              thumbnail_url?: string;
+            };
+            if (meta.title) title = meta.title.slice(0, 140);
+            if (meta.provider_name) subtitle = `${meta.provider_name} · ${spType}`;
+            if (meta.thumbnail_url && meta.thumbnail_url.startsWith("https://")) {
+              artworkUrl = meta.thumbnail_url;
+            }
+          }
+        } catch {
+          // Fallback metadata
+        }
+
+        res.json({
+          source: "spotify",
+          kind: spType === "track" ? "track" : "playlist",
+          title,
+          subtitle,
+          url: canonicalUrl,
+          externalId: `spotify:${spType}:${spId}`,
+          artworkUrl,
+          durationSeconds: 0,
+        });
+        return;
+      }
+
+      // 3. SoundCloud Track or Set
+      if (host === "soundcloud.com" || host === "www.soundcloud.com" || host === "m.soundcloud.com") {
+        const canonicalUrl = `https://soundcloud.com${parsed.pathname}`;
+        const isPlaylist = parsed.pathname.includes("/sets/");
+        let title = "SoundCloud Stream";
+        let subtitle = "SoundCloud";
+        let artworkUrl = "";
+
+        try {
+          const oembedRes = await fetch(
+            `https://soundcloud.com/oembed?format=json&url=${encodeURIComponent(canonicalUrl)}`
+          );
+          if (oembedRes.ok) {
+            const meta = (await oembedRes.json()) as {
+              title?: string;
+              author_name?: string;
+              thumbnail_url?: string;
+            };
+            if (meta.title) title = meta.title.slice(0, 140);
+            if (meta.author_name) subtitle = `${meta.author_name.slice(0, 90)} · SoundCloud`;
+            if (meta.thumbnail_url && meta.thumbnail_url.startsWith("https://")) {
+              artworkUrl = meta.thumbnail_url;
+            }
+          }
+        } catch {
+          // Fallback metadata
+        }
+
+        res.json({
+          source: "soundcloud",
+          kind: isPlaylist ? "playlist" : "track",
+          title,
+          subtitle,
+          url: canonicalUrl,
+          externalId: canonicalUrl.slice(0, 200),
+          artworkUrl,
+          durationSeconds: 0,
+        });
+        return;
+      }
+
+      // 4. Dailymotion Video (dailymotion.com/video/:id, dai.ly/:id, geo.dailymotion.com/player.html?video=:id)
+      if (
+        host === "dailymotion.com" ||
+        host === "www.dailymotion.com" ||
+        host === "dai.ly" ||
+        host === "geo.dailymotion.com"
+      ) {
+        let dmId = "";
+        if (host === "dai.ly") {
+          dmId = parsed.pathname.split("/").filter(Boolean)[0] || "";
+        } else if (host === "geo.dailymotion.com") {
+          dmId = parsed.searchParams.get("video") || "";
+        } else {
+          const dmMatch = /\/(?:embed\/)?video\/([a-zA-Z0-9]+)/.exec(parsed.pathname);
+          dmId = dmMatch?.[1] || "";
+        }
+
+        if (!/^[a-zA-Z0-9]{4,24}$/.test(dmId)) {
+          res.status(400).json({ error: "Paste a valid Dailymotion video URL (e.g. dailymotion.com/video/x...)." });
+          return;
+        }
+
+        const canonicalUrl = `https://www.dailymotion.com/video/${dmId}`;
+        let title = "Dailymotion Video";
+        let subtitle = "Dailymotion";
+        let artworkUrl = "";
+
+        try {
+          const oembedRes = await fetch(
+            `https://www.dailymotion.com/services/oembed?url=${encodeURIComponent(canonicalUrl)}`
+          );
+          if (oembedRes.ok) {
+            const meta = (await oembedRes.json()) as {
+              title?: string;
+              author_name?: string;
+              thumbnail_url?: string;
+            };
+            if (meta.title) title = meta.title.slice(0, 140);
+            if (meta.author_name) subtitle = `${meta.author_name.slice(0, 90)} · Dailymotion`;
+            if (meta.thumbnail_url && meta.thumbnail_url.startsWith("https://")) {
+              artworkUrl = meta.thumbnail_url;
+            }
+          }
+        } catch {
+          // Fallback metadata
+        }
+
+        res.json({
+          source: "dailymotion",
+          kind: "video",
+          title,
+          subtitle,
+          url: canonicalUrl,
+          externalId: dmId,
+          artworkUrl,
+          durationSeconds: 0,
+        });
+        return;
+      }
+
+      // 5. Vimeo Public Video
+      if (host === "vimeo.com" || host === "www.vimeo.com" || host === "player.vimeo.com") {
+        const vmMatch = /\/(?:video\/|channels\/[^/]+\/|groups\/[^/]+\/videos\/)?(\d{5,15})/.exec(parsed.pathname);
+        const vimeoId = vmMatch?.[1] || "";
+        if (!vimeoId) {
+          res.status(400).json({ error: "Paste a valid Vimeo video link (e.g. vimeo.com/123456789)." });
+          return;
+        }
+        const canonicalUrl = `https://vimeo.com/${vimeoId}`;
+        let title = "Vimeo Video";
+        let subtitle = "Vimeo";
+        let artworkUrl = "";
+        let durationSeconds = 0;
+
+        try {
+          const oembedRes = await fetch(
+            `https://vimeo.com/api/oembed.json?url=${encodeURIComponent(canonicalUrl)}`
+          );
+          if (oembedRes.ok) {
+            const meta = (await oembedRes.json()) as {
+              title?: string;
+              author_name?: string;
+              thumbnail_url?: string;
+              duration?: number;
+            };
+            if (meta.title) title = meta.title.slice(0, 140);
+            if (meta.author_name) subtitle = `${meta.author_name.slice(0, 90)} · Vimeo`;
+            if (meta.thumbnail_url && meta.thumbnail_url.startsWith("https://")) {
+              artworkUrl = meta.thumbnail_url;
+            }
+            if (typeof meta.duration === "number" && Number.isFinite(meta.duration)) {
+              durationSeconds = Math.max(0, Math.round(meta.duration));
+            }
+          }
+        } catch {
+          // Fallback metadata
+        }
+
+        res.json({
+          source: "vimeo",
+          kind: "video",
+          title,
+          subtitle,
+          url: canonicalUrl,
+          externalId: vimeoId,
+          artworkUrl,
+          durationSeconds,
+        });
+        return;
+      }
+
+      // 6. PeerTube Public Video (/w/:shortId or /videos/watch/:id on any public HTTPS PeerTube instance)
+      const ptMatch = /^\/(?:w|videos\/watch|videos\/embed)\/([a-zA-Z0-9_-]{6,48})/.exec(parsed.pathname);
+      if (ptMatch) {
+        const ptId = ptMatch[1];
+        const canonicalUrl = `https://${host}/videos/watch/${ptId}`;
+        const embedUrl = `https://${host}/videos/embed/${ptId}`;
+        res.json({
+          source: "peertube",
+          kind: "video",
+          title: `PeerTube Video (${host})`,
+          subtitle: `${host} · PeerTube Public Video`,
+          url: canonicalUrl,
+          externalId: embedUrl,
+          artworkUrl: "",
+          durationSeconds: 0,
+        });
+        return;
+      }
+
+      // 7. Direct Public HTTPS HTML5 Video (.mp4, .webm, .ogv, .m4v, .mov) — client <video> plays directly through Web Audio Analog DSP
+      const pathSlug = parsed.pathname.split("/").filter(Boolean).pop() || host;
+      const cleanTitle = decodeURIComponent(pathSlug)
+        .replace(/\.[a-z0-9]{2,5}$/i, "")
+        .replace(/[-_]+/g, " ")
+        .trim()
+        .slice(0, 100);
+
+      if (/\.(mp4|webm|ogv|m4v|mov)$/i.test(parsed.pathname)) {
+        res.json({
+          source: "video",
+          kind: "video",
+          title: cleanTitle ? cleanTitle.charAt(0).toUpperCase() + cleanTitle.slice(1) : "HTML5 Video Stream",
+          subtitle: `${host} · HTML5 Video (Analog EQ & VU)`,
+          url: parsed.toString(),
+          externalId: pathSlug.slice(0, 120),
+          artworkUrl: "",
+          durationSeconds: 0,
+        });
+        return;
+      }
+
+      // 8. Direct Public HTTPS Audio / Internet Radio Stream (no server fetch — client <audio> plays directly through Web Audio DSP)
+      res.json({
+        source: "radio",
+        kind: "station",
+        title: cleanTitle ? cleanTitle.charAt(0).toUpperCase() + cleanTitle.slice(1) : host,
+        subtitle: `${host} · Direct Analog DSP Stream`,
+        url: parsed.toString(),
+        externalId: host.slice(0, 120),
+        artworkUrl: "",
+        durationSeconds: 0,
+      });
+    } catch {
+      res.status(500).json({ error: "Could not resolve that streaming URL." });
+    }
+  });
+
+  // Zero-Key Dailymotion Public Video Search Proxy
+  app.get("/api/dailymotion/search", async (req: Request, res: Response) => {
+    const q = String(req.query.q || "").trim().slice(0, 120);
+    const limitRaw = Number(req.query.limit || 10);
+    const limit = Math.max(1, Math.min(16, Number.isFinite(limitRaw) ? Math.round(limitRaw) : 10));
+
+    if (!q) {
+      res.status(400).json({ error: "Enter a search query to browse Dailymotion videos." });
+      return;
+    }
+
+    try {
+      const params = new URLSearchParams({
+        search: q,
+        limit: String(limit),
+        fields: "id,title,duration,thumbnail_360_url,thumbnail_url,embed_url,url,owner.screenname",
+        flags: "no_explicit",
+      });
+
+      const dmRes = await fetch(`https://api.dailymotion.com/videos?${params.toString()}`);
+      if (!dmRes.ok) {
+        res.status(dmRes.status).json({ error: "Dailymotion search returned an error. Try again shortly." });
+        return;
+      }
+
+      const payload = (await dmRes.json()) as {
+        list?: Array<{
+          id?: string;
+          title?: string;
+          duration?: number;
+          thumbnail_360_url?: string;
+          thumbnail_url?: string;
+          embed_url?: string;
+          url?: string;
+          "owner.screenname"?: string;
+        }>;
+      };
+
+      const results = (payload.list || [])
+        .filter((item) => Boolean(item.id && /^[a-zA-Z0-9]{4,24}$/.test(item.id)))
+        .map((item) => {
+          const dmId = item.id!;
+          const thumb =
+            item.thumbnail_360_url?.startsWith("https://")
+              ? item.thumbnail_360_url
+              : item.thumbnail_url?.startsWith("https://")
+                ? item.thumbnail_url
+                : "";
+          return {
+            id: `dm_${dmId}`,
+            externalId: dmId,
+            title: (item.title || "Dailymotion Video").slice(0, 140),
+            channelTitle: (item["owner.screenname"] || "Dailymotion").slice(0, 80),
+            durationSeconds: typeof item.duration === "number" && Number.isFinite(item.duration) ? Math.max(0, Math.round(item.duration)) : 0,
+            artworkUrl: thumb,
+            url: `https://www.dailymotion.com/video/${dmId}`,
+            embedUrl: `https://geo.dailymotion.com/player.html?video=${dmId}`,
+          };
+        });
+
+      res.json({ results });
+    } catch {
+      res.status(502).json({ error: "Could not reach Dailymotion video search." });
+    }
+  });
+
+  // YouTube Data API v3 Search & Playlist Inspection (optional YOUTUBE_API_KEY)
+  app.get("/api/youtube/status", (_req: Request, res: Response) => {
+    res.json({ configured: Boolean(process.env.YOUTUBE_API_KEY) });
+  });
+
+  app.get("/api/youtube/search", async (req: Request, res: Response) => {
+    const apiKey = process.env.YOUTUBE_API_KEY;
+    if (!apiKey) {
+      res.status(503).json({
+        error: "YouTube search requires YOUTUBE_API_KEY in Settings > Secrets. You can still paste any YouTube or YouTube Music link directly.",
+        needsKey: true,
+      });
+      return;
+    }
+
+    const q = String(req.query.q || "").trim().slice(0, 120);
+    const kind = req.query.type === "playlist" ? "playlist" : "video";
+    if (!q) {
+      res.status(400).json({ error: "Enter a search query for YouTube Music." });
+      return;
+    }
+
+    try {
+      const params = new URLSearchParams({
+        part: "snippet",
+        q,
+        type: kind,
+        maxResults: "12",
+        key: apiKey,
+      });
+      if (kind === "video") {
+        params.set("videoEmbeddable", "true");
+        params.set("videoCategoryId", "10");
+      }
+
+      const ytRes = await fetch(`https://www.googleapis.com/youtube/v3/search?${params.toString()}`);
+      const payload = (await ytRes.json()) as {
+        error?: { message?: string };
+        items?: Array<{
+          id?: { videoId?: string; playlistId?: string };
+          snippet?: {
+            title?: string;
+            channelTitle?: string;
+            thumbnails?: { high?: { url?: string }; medium?: { url?: string } };
+          };
+        }>;
+      };
+
+      if (!ytRes.ok) {
+        res.status(ytRes.status).json({ error: payload.error?.message || "YouTube search failed." });
+        return;
+      }
+
+      const results = (payload.items || [])
+        .map((item) => {
+          const externalId = kind === "playlist" ? item.id?.playlistId : item.id?.videoId;
+          if (!externalId) return null;
+          const url =
+            kind === "playlist"
+              ? `https://www.youtube.com/playlist?list=${externalId}`
+              : `https://www.youtube.com/watch?v=${externalId}`;
+          return {
+            id: `yt_${externalId}`,
+            kind: kind === "playlist" ? ("playlist" as const) : ("track" as const),
+            externalId,
+            title: (item.snippet?.title || "YouTube Track").replace(/&amp;/g, "&").replace(/&#39;/g, "'").replace(/&quot;/g, '"'),
+            channelTitle: item.snippet?.channelTitle || "YouTube",
+            artworkUrl:
+              item.snippet?.thumbnails?.high?.url ||
+              item.snippet?.thumbnails?.medium?.url ||
+              (kind === "video" ? `https://i.ytimg.com/vi/${externalId}/hqdefault.jpg` : ""),
+            url,
+          };
+        })
+        .filter((v): v is NonNullable<typeof v> => Boolean(v));
+
+      res.json({ results });
+    } catch {
+      res.status(502).json({ error: "Could not reach YouTube Data API." });
+    }
+  });
+
+  app.get("/api/youtube/playlist", async (req: Request, res: Response) => {
+    const apiKey = process.env.YOUTUBE_API_KEY;
+    if (!apiKey) {
+      res.status(503).json({
+        error: "Playlist tracklisting requires YOUTUBE_API_KEY. You can still play the full YouTube playlist directly.",
+        needsKey: true,
+      });
+      return;
+    }
+
+    const listId = String(req.query.listId || "").trim();
+    if (!/^[a-zA-Z0-9_-]{10,64}$/.test(listId)) {
+      res.status(400).json({ error: "Invalid YouTube playlist ID." });
+      return;
+    }
+
+    try {
+      const params = new URLSearchParams({
+        part: "snippet",
+        playlistId: listId,
+        maxResults: "25",
+        key: apiKey,
+      });
+      const ytRes = await fetch(`https://www.googleapis.com/youtube/v3/playlistItems?${params.toString()}`);
+      const payload = (await ytRes.json()) as {
+        error?: { message?: string };
+        items?: Array<{
+          snippet?: {
+            title?: string;
+            videoOwnerChannelTitle?: string;
+            channelTitle?: string;
+            resourceId?: { videoId?: string };
+            thumbnails?: { high?: { url?: string }; medium?: { url?: string } };
+          };
+        }>;
+      };
+
+      if (!ytRes.ok) {
+        res.status(ytRes.status).json({ error: payload.error?.message || "Could not load playlist items." });
+        return;
+      }
+
+      const items = (payload.items || [])
+        .map((item) => {
+          const videoId = item.snippet?.resourceId?.videoId;
+          if (!videoId || item.snippet?.title === "Private video" || item.snippet?.title === "Deleted video") {
+            return null;
+          }
+          return {
+            id: `yt_${videoId}`,
+            kind: "track" as const,
+            externalId: videoId,
+            title: item.snippet?.title || "YouTube Track",
+            channelTitle: item.snippet?.videoOwnerChannelTitle || item.snippet?.channelTitle || "YouTube",
+            artworkUrl:
+              item.snippet?.thumbnails?.high?.url ||
+              item.snippet?.thumbnails?.medium?.url ||
+              `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg`,
+            url: `https://www.youtube.com/watch?v=${videoId}`,
+          };
+        })
+        .filter((v): v is NonNullable<typeof v> => Boolean(v));
+
+      res.json({ items });
+    } catch {
+      res.status(502).json({ error: "Could not load YouTube playlist tracks." });
+    }
+  });
+
+  // Spotify OAuth (Popup Flow + Iframe-Safe Cookie + In-Memory Bearer Session)
+  app.get("/api/spotify/status", async (req: Request, res: Response) => {
+    const configured = Boolean(process.env.SPOTIFY_CLIENT_ID && process.env.SPOTIFY_CLIENT_SECRET);
+    const active = configured ? await getValidSpotifySession(req) : null;
+    const base = getAppBaseUrl();
+    res.json({
+      configured,
+      connected: Boolean(active),
+      displayName: active?.session.displayName,
+      product: active?.session.product,
+      email: active?.session.email,
+      callbackUrlDev: `${base}/auth/spotify/callback`,
+    });
+  });
+
+  app.get("/api/spotify/auth-url", (_req: Request, res: Response) => {
+    const clientId = process.env.SPOTIFY_CLIENT_ID;
+    const clientSecret = process.env.SPOTIFY_CLIENT_SECRET;
+    if (!clientId || !clientSecret) {
+      res.status(503).json({
+        error: "Spotify OAuth is not configured yet. Add SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET in Settings > Secrets.",
+        callbackUrl: getSpotifyRedirectUri(),
+      });
+      return;
+    }
+
+    // Prune stale states older than 10 minutes
+    const cutoff = Date.now() - 10 * 60 * 1000;
+    for (const [k, ts] of spotifyOAuthStates.entries()) {
+      if (ts < cutoff) spotifyOAuthStates.delete(k);
+    }
+
+    const state = crypto.randomBytes(16).toString("hex");
+    spotifyOAuthStates.set(state, Date.now());
+
+    const params = new URLSearchParams({
+      client_id: clientId,
+      response_type: "code",
+      redirect_uri: getSpotifyRedirectUri(),
+      scope: SPOTIFY_SCOPES,
+      state,
+      show_dialog: "true",
+    });
+
+    res.json({
+      url: `https://accounts.spotify.com/authorize?${params.toString()}`,
+      redirectUri: getSpotifyRedirectUri(),
+    });
+  });
+
+  const handleSpotifyCallback = async (req: Request, res: Response) => {
+    const code = String(req.query.code || "");
+    const state = String(req.query.state || "");
+    const errorParam = String(req.query.error || "");
+
+    const renderPopupClose = (payload: Record<string, unknown>, message: string) => {
+      const safeJson = JSON.stringify(payload).replace(/</g, "\\u003c");
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      res.send(`<!DOCTYPE html><html><body style="background:#121110;color:#F3EFE8;font-family:sans-serif;padding:24px;">
+        <p>${message}</p>
+        <script>
+          if (window.opener) {
+            window.opener.postMessage(${safeJson}, '*');
+            window.close();
+          }
+        </script>
+      </body></html>`);
+    };
+
+    if (errorParam || !code || !state || !spotifyOAuthStates.has(state)) {
+      renderPopupClose(
+        { type: "OAUTH_AUTH_ERROR", provider: "spotify", error: errorParam || "Authorization cancelled or invalid state." },
+        "Spotify sign-in was cancelled. You can close this window."
+      );
+      return;
+    }
+    spotifyOAuthStates.delete(state);
+
+    const clientId = process.env.SPOTIFY_CLIENT_ID;
+    const clientSecret = process.env.SPOTIFY_CLIENT_SECRET;
+    if (!clientId || !clientSecret) {
+      renderPopupClose(
+        { type: "OAUTH_AUTH_ERROR", provider: "spotify", error: "Spotify credentials are missing on the server." },
+        "Spotify configuration missing. You can close this window."
+      );
+      return;
+    }
+
+    try {
+      const basic = Buffer.from(`${clientId}:${clientSecret}`).toString("base64");
+      const tokenRes = await fetch("https://accounts.spotify.com/api/token", {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${basic}`,
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: getSpotifyRedirectUri(),
+        }),
+      });
+
+      const tokenData = (await tokenRes.json()) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        error_description?: string;
+      };
+
+      if (!tokenRes.ok || !tokenData.access_token) {
+        renderPopupClose(
+          { type: "OAUTH_AUTH_ERROR", provider: "spotify", error: tokenData.error_description || "Token exchange failed." },
+          "Could not complete Spotify sign-in. You can close this window."
+        );
+        return;
+      }
+
+      const meRes = await fetch("https://api.spotify.com/v1/me", {
+        headers: { Authorization: `Bearer ${tokenData.access_token}` },
+      });
+      const me = meRes.ok
+        ? ((await meRes.json()) as { display_name?: string; product?: string; email?: string })
+        : {};
+
+      const sid = crypto.randomBytes(24).toString("hex");
+      spotifySessions.set(sid, {
+        accessToken: tokenData.access_token,
+        refreshToken: tokenData.refresh_token || "",
+        expiresAt: Date.now() + (tokenData.expires_in || 3600) * 1000,
+        displayName: me.display_name || "Spotify Listener",
+        product: me.product || "free",
+        email: me.email || "",
+      });
+
+      res.setHeader(
+        "Set-Cookie",
+        `amberreel_sp_sid=${encodeURIComponent(sid)}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=86400`
+      );
+
+      renderPopupClose(
+        {
+          type: "OAUTH_AUTH_SUCCESS",
+          provider: "spotify",
+          sessionToken: sid,
+          displayName: me.display_name || "Spotify Listener",
+          product: me.product || "free",
+        },
+        "Spotify connected! Returning to AmberReel..."
+      );
+    } catch {
+      renderPopupClose(
+        { type: "OAUTH_AUTH_ERROR", provider: "spotify", error: "Unexpected error during Spotify sign-in." },
+        "Spotify sign-in failed. You can close this window."
+      );
+    }
+  };
+
+  app.get(["/auth/spotify/callback", "/auth/spotify/callback/"], handleSpotifyCallback);
+
+  app.get("/api/spotify/token", async (req: Request, res: Response) => {
+    const active = await getValidSpotifySession(req);
+    if (!active) {
+      res.status(401).json({ error: "Connect Spotify to stream with the Web Playback SDK." });
+      return;
+    }
+    res.json({
+      accessToken: active.session.accessToken,
+      product: active.session.product,
+      expiresAt: active.session.expiresAt,
+    });
+  });
+
+  app.get("/api/spotify/playlists", async (req: Request, res: Response) => {
+    const active = await getValidSpotifySession(req);
+    if (!active) {
+      res.status(401).json({ error: "Spotify session not active." });
+      return;
+    }
+    try {
+      const spRes = await fetch("https://api.spotify.com/v1/me/playlists?limit=24", {
+        headers: { Authorization: `Bearer ${active.session.accessToken}` },
+      });
+      if (!spRes.ok) {
+        res.status(spRes.status).json({ error: "Could not load Spotify playlists." });
+        return;
+      }
+      const data = (await spRes.json()) as {
+        items?: Array<{
+          id: string;
+          name: string;
+          description?: string;
+          uri: string;
+          owner?: { display_name?: string };
+          tracks?: { total?: number };
+          images?: Array<{ url: string }>;
+          external_urls?: { spotify?: string };
+        }>;
+      };
+      const playlists = (data.items || []).map((pl) => ({
+        id: pl.id,
+        name: pl.name,
+        description: pl.description || "",
+        ownerName: pl.owner?.display_name || "Spotify",
+        trackCount: pl.tracks?.total || 0,
+        artworkUrl: pl.images?.[0]?.url || "",
+        externalUrl: pl.external_urls?.spotify || `https://open.spotify.com/playlist/${pl.id}`,
+        uri: pl.uri,
+      }));
+      res.json({ playlists });
+    } catch {
+      res.status(502).json({ error: "Could not reach Spotify API." });
+    }
+  });
+
+  app.get("/api/spotify/playlists/:playlistId/tracks", async (req: Request, res: Response) => {
+    const active = await getValidSpotifySession(req);
+    if (!active) {
+      res.status(401).json({ error: "Spotify session not active." });
+      return;
+    }
+    const playlistId = String(req.params.playlistId || "").trim();
+    if (!/^[a-zA-Z0-9]{10,40}$/.test(playlistId)) {
+      res.status(400).json({ error: "Invalid Spotify playlist ID." });
+      return;
+    }
+    try {
+      const spRes = await fetch(
+        `https://api.spotify.com/v1/playlists/${encodeURIComponent(playlistId)}/tracks?limit=30`,
+        {
+          headers: { Authorization: `Bearer ${active.session.accessToken}` },
+        }
+      );
+      if (!spRes.ok) {
+        res.status(spRes.status).json({ error: "Could not load Spotify playlist tracks." });
+        return;
+      }
+      const data = (await spRes.json()) as {
+        items?: Array<{
+          track?: {
+            id?: string;
+            uri?: string;
+            name?: string;
+            duration_ms?: number;
+            preview_url?: string | null;
+            artists?: Array<{ name?: string }>;
+            album?: { name?: string; images?: Array<{ url: string }> };
+            external_urls?: { spotify?: string };
+          };
+        }>;
+      };
+      const tracks = (data.items || [])
+        .map((row) => row.track)
+        .filter((t): t is NonNullable<typeof t> => Boolean(t?.id && t?.uri))
+        .map((t) => ({
+          id: t.id!,
+          uri: t.uri!,
+          title: t.name || "Spotify Track",
+          artist: (t.artists || []).map((a) => a.name).filter(Boolean).join(", ") || "Spotify",
+          album: t.album?.name || "",
+          durationSeconds: Math.round((t.duration_ms || 0) / 1000),
+          artworkUrl: t.album?.images?.[0]?.url || "",
+          externalUrl: t.external_urls?.spotify || `https://open.spotify.com/track/${t.id}`,
+          previewUrl: t.preview_url || null,
+        }));
+      res.json({ tracks });
+    } catch {
+      res.status(502).json({ error: "Could not load tracks from Spotify." });
+    }
+  });
+
+  app.post("/api/spotify/disconnect", (req: Request, res: Response) => {
+    const sid = getSpotifySessionId(req);
+    if (sid) spotifySessions.delete(sid);
+    res.setHeader(
+      "Set-Cookie",
+      "amberreel_sp_sid=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0"
+    );
+    res.json({ ok: true });
   });
 
   app.post("/api/analyze-scene", async (req: Request, res: Response) => {

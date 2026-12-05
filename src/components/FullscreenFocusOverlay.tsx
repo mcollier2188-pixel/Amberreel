@@ -1,12 +1,15 @@
 import { useEffect } from "react";
-import { Minimize2, Pause, Play, RotateCcw, Volume2, VolumeX } from "lucide-react";
-import type { PomodoroPhase, StudioTrack } from "../types/studio";
+import { Minimize2, Moon, Pause, Play, RotateCcw, Volume2, VolumeX } from "lucide-react";
+import type { PomodoroPhase, StreamItem, StudioTrack } from "../types/studio";
+import { STREAM_SOURCE_META } from "../data/streamPresets";
 import { formatTimecode } from "../lib/api";
 import { WaveformVisualizer } from "./WaveformVisualizer";
 
 interface FullscreenFocusOverlayProps {
   isOpen: boolean;
   track: StudioTrack | null;
+  activeSource?: "amberreel" | "stream";
+  activeStream?: StreamItem | null;
   peaks: number[];
   progress: number;
   isPlaying: boolean;
@@ -14,10 +17,13 @@ interface FullscreenFocusOverlayProps {
   phase: PomodoroPhase;
   secondsRemaining: number;
   isTimerRunning: boolean;
+  sleepMinutes: number | null;
+  sleepSecondsRemaining: number | null;
   onClose: () => void;
   onSelectPhase: (phase: PomodoroPhase) => void;
   onToggleTimer: () => void;
   onResetTimer: () => void;
+  onSetSleepMinutes: (minutes: number | null) => void;
   onTogglePlay: () => void;
   onToggleFoley: () => void;
   onSeek: (fraction: number) => void;
@@ -28,6 +34,8 @@ const DEFAULT_BACKDROP = "/src/assets/images/scene_rainy_desk_1796447186264.jpg"
 export function FullscreenFocusOverlay({
   isOpen,
   track,
+  activeSource = "amberreel",
+  activeStream = null,
   peaks,
   progress,
   isPlaying,
@@ -35,10 +43,13 @@ export function FullscreenFocusOverlay({
   phase,
   secondsRemaining,
   isTimerRunning,
+  sleepMinutes,
+  sleepSecondsRemaining,
   onClose,
   onSelectPhase,
   onToggleTimer,
   onResetTimer,
+  onSetSleepMinutes,
   onTogglePlay,
   onToggleFoley,
   onSeek,
@@ -54,7 +65,21 @@ export function FullscreenFocusOverlay({
 
   if (!isOpen) return null;
 
-  const backdropSrc = track?.coverArtDataUrl || track?.sceneThumbnailUrl || DEFAULT_BACKDROP;
+  const isStreamActive = activeSource === "stream" && Boolean(activeStream);
+  const backdropSrc = isStreamActive
+    ? activeStream?.artworkUrl || DEFAULT_BACKDROP
+    : track?.coverArtDataUrl || track?.sceneThumbnailUrl || DEFAULT_BACKDROP;
+  const displayTitle = isStreamActive
+    ? activeStream!.title
+    : track
+      ? track.title
+      : "Ambient Study Room";
+  const displaySubtitle = isStreamActive
+    ? `${STREAM_SOURCE_META[activeStream!.source].label} · ${activeStream!.subtitle}`
+    : track
+      ? `${track.bpm} BPM · ${track.moodLabel}`
+      : "Pure procedural foley soundscape";
+  const canTogglePlayback = isStreamActive || Boolean(track?.audioBlob);
 
   return (
     <div
@@ -76,16 +101,44 @@ export function FullscreenFocusOverlay({
       />
 
       {/* Top Strip */}
-      <div className="relative z-10 flex items-center justify-between px-6 py-5 sm:px-10">
+      <div className="relative z-10 flex flex-wrap items-center justify-between gap-3 px-6 py-5 sm:px-10">
         <span className="font-display text-base font-semibold text-[#F3EFE8]">AmberReel Focus</span>
-        <button
-          type="button"
-          onClick={onClose}
-          className="inline-flex h-10 items-center gap-2 rounded-lg border border-[#F3EFE8]/20 bg-[#121110]/70 px-3.5 text-xs font-medium text-[#F3EFE8] backdrop-blur-md hover:border-[#F3EFE8]/40 cursor-pointer"
-        >
-          <Minimize2 className="h-4 w-4" aria-hidden="true" />
-          <span>Exit Focus (Esc)</span>
-        </button>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          {/* Auto-Fade Sleep Timer */}
+          <div className="flex items-center gap-1 rounded-lg border border-[#F3EFE8]/15 bg-[#121110]/70 px-2 py-1 backdrop-blur-md">
+            <Moon className="h-3.5 w-3.5 text-[#E59A3C] shrink-0" aria-hidden="true" />
+            <span className="text-[11px] font-medium text-[#9A9286] mr-1 whitespace-nowrap">
+              {sleepSecondsRemaining !== null ? `Fade ${formatTimecode(sleepSecondsRemaining)}` : "Sleep Fade"}
+            </span>
+            {([null, 15, 30, 60] as Array<number | null>).map((mins) => {
+              const active = sleepMinutes === mins;
+              return (
+                <button
+                  key={mins === null ? "off" : mins}
+                  type="button"
+                  onClick={() => onSetSleepMinutes(mins)}
+                  className={`rounded px-2 py-1 text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+                    active
+                      ? "bg-[#E59A3C] text-[#121110] font-semibold"
+                      : "text-[#F3EFE8]/75 hover:bg-[#23211E] hover:text-[#F3EFE8]"
+                  }`}
+                >
+                  {mins === null ? "Off" : `${mins}m`}
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="inline-flex h-10 items-center gap-2 rounded-lg border border-[#F3EFE8]/20 bg-[#121110]/70 px-3.5 text-xs font-medium text-[#F3EFE8] backdrop-blur-md hover:border-[#F3EFE8]/40 whitespace-nowrap cursor-pointer"
+          >
+            <Minimize2 className="h-4 w-4" aria-hidden="true" />
+            <span>Exit Focus (Esc)</span>
+          </button>
+        </div>
       </div>
 
       {/* Center Oversized Pomodoro Clock */}
@@ -142,22 +195,30 @@ export function FullscreenFocusOverlay({
           <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
             <div className="min-w-0">
               <div className="truncate font-display text-sm font-semibold text-[#F3EFE8]">
-                {track ? track.title : "Ambient Study Room"}
+                {displayTitle}
               </div>
-              <div className="text-xs text-[#9A9286]">
-                {track ? `${track.bpm} BPM · ${track.moodLabel}` : "Pure procedural foley soundscape"}
+              <div className="text-xs text-[#9A9286] truncate">
+                {displaySubtitle}
               </div>
             </div>
 
             <div className="flex items-center gap-2">
-              {track && track.audioBlob && (
+              {canTogglePlayback && (
                 <button
                   type="button"
                   onClick={onTogglePlay}
                   className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#F3EFE8]/15 bg-[#23211E] px-3 text-xs font-medium text-[#F3EFE8] hover:border-[#E59A3C]/60 cursor-pointer"
                 >
                   {isPlaying ? <Pause className="h-3.5 w-3.5" aria-hidden="true" /> : <Play className="h-3.5 w-3.5" aria-hidden="true" />}
-                  <span>{isPlaying ? "Pause Tape" : "Play Tape"}</span>
+                  <span>
+                    {isPlaying
+                      ? isStreamActive
+                        ? "Pause Stream"
+                        : "Pause Tape"
+                      : isStreamActive
+                        ? "Play Stream"
+                        : "Play Tape"}
+                  </span>
                 </button>
               )}
 
@@ -177,11 +238,11 @@ export function FullscreenFocusOverlay({
           </div>
 
           <WaveformVisualizer
-            peaks={peaks}
+            peaks={isStreamActive ? [] : peaks}
             progress={progress}
             isPlaying={isPlaying}
             isFoleyPlaying={foleyEnabled}
-            hasTrack={Boolean(track?.audioBlob)}
+            hasTrack={canTogglePlayback}
             onSeek={onSeek}
           />
         </div>

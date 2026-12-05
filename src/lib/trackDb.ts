@@ -1,10 +1,11 @@
 import { DEFAULT_MASTERING_FX } from "../data/studioPresets";
-import type { MixerSettings, PomodoroDurations, StudioTrack, StudyPlaylist } from "../types/studio";
+import type { MixerSettings, PomodoroDurations, StreamItem, StudioTrack, StudyPlaylist } from "../types/studio";
 
 const DB_NAME = "amberreel-studio-db";
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const TRACKS_STORE = "tracks";
 const PLAYLISTS_STORE = "playlists";
+const STREAM_ITEMS_STORE = "streamItems";
 
 const POMODORO_PREFS_KEY = "amberreel:pomodoro-durations";
 const MIXER_PREFS_KEY = "amberreel:mixer-defaults";
@@ -24,6 +25,10 @@ function openDatabase(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(PLAYLISTS_STORE)) {
         const store = db.createObjectStore(PLAYLISTS_STORE, { keyPath: "id" });
+        store.createIndex("updatedAt", "updatedAt", { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STREAM_ITEMS_STORE)) {
+        const store = db.createObjectStore(STREAM_ITEMS_STORE, { keyPath: "id" });
         store.createIndex("updatedAt", "updatedAt", { unique: false });
       }
     };
@@ -110,6 +115,39 @@ export async function deletePlaylist(id: string): Promise<void> {
     tx.objectStore(PLAYLISTS_STORE).delete(id);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error ?? new Error("Failed to delete playlist."));
+  });
+}
+
+export async function getAllStreamItems(): Promise<StreamItem[]> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STREAM_ITEMS_STORE, "readonly");
+    const request = tx.objectStore(STREAM_ITEMS_STORE).getAll();
+    request.onsuccess = () => {
+      const items = (request.result as StreamItem[]).sort((a, b) => b.updatedAt - a.updatedAt);
+      resolve(items);
+    };
+    request.onerror = () => reject(request.error ?? new Error("Failed to load saved streams."));
+  });
+}
+
+export async function saveStreamItem(item: StreamItem): Promise<void> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STREAM_ITEMS_STORE, "readwrite");
+    tx.objectStore(STREAM_ITEMS_STORE).put(item);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error("Failed to save stream item."));
+  });
+}
+
+export async function deleteStreamItem(id: string): Promise<void> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(STREAM_ITEMS_STORE, "readwrite");
+    tx.objectStore(STREAM_ITEMS_STORE).delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error("Failed to delete stream item."));
   });
 }
 

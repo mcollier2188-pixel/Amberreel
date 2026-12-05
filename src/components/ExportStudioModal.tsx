@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Award, Download, Film, FileText, Loader2, Music, X } from "lucide-react";
+import { Award, Download, Film, FileText, FolderUp, Loader2, Music, X } from "lucide-react";
 import type { StudioTrack } from "../types/studio";
 import { formatPreciseTimecode, sanitizeFilename, triggerDownload } from "../lib/api";
 import {
@@ -17,9 +17,11 @@ interface ExportStudioModalProps {
   track: StudioTrack | null;
   defaultCreatorName: string;
   isExportingWav: boolean;
+  isSavingToDrive: boolean;
   onClose: () => void;
   onExportMp3: (track: StudioTrack) => void;
   onExportMixedWav: (track: StudioTrack) => void;
+  onSaveToGoogleDrive: (track: StudioTrack, format: "mp3" | "wav") => Promise<void>;
   onStartPlaybackAt: (sec: number) => Promise<void>;
   onPausePlayback: () => void;
   onNotice: (type: "success" | "error", text: string) => void;
@@ -31,9 +33,11 @@ export function ExportStudioModal({
   track,
   defaultCreatorName,
   isExportingWav,
+  isSavingToDrive,
   onClose,
   onExportMp3,
   onExportMixedWav,
+  onSaveToGoogleDrive,
   onStartPlaybackAt,
   onPausePlayback,
   onNotice,
@@ -44,11 +48,13 @@ export function ExportStudioModal({
   const [videoProgress, setVideoProgress] = useState(0);
   const [creatorName, setCreatorName] = useState(defaultCreatorName || "AmberReel Creator");
   const [isExportingLicense, setIsExportingLicense] = useState(false);
+  const [pendingDriveSave, setPendingDriveSave] = useState<"mp3" | "wav" | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (isOpen) {
       setTab(initialTab);
+      setPendingDriveSave(null);
       if (defaultCreatorName) {
         setCreatorName(defaultCreatorName);
       }
@@ -58,13 +64,13 @@ export function ExportStudioModal({
   useEffect(() => {
     if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !isRecordingVideo) {
+      if (e.key === "Escape" && !isRecordingVideo && !isSavingToDrive) {
         onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isOpen, isRecordingVideo, onClose]);
+  }, [isOpen, isRecordingVideo, isSavingToDrive, onClose]);
 
   if (!isOpen || !track) return null;
 
@@ -221,6 +227,76 @@ export function ExportStudioModal({
                 )}
                 <span>{isExportingWav ? "Rendering..." : "Export WAV"}</span>
               </button>
+            </div>
+
+            {/* Save to Google Drive (with mandatory explicit user confirmation before upload) */}
+            <div className="rounded-lg border border-[#F3EFE8]/[0.08] bg-[#121110] p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-sm font-semibold text-[#F3EFE8]">Save Master to Google Drive</div>
+                  <p className="mt-0.5 text-xs text-[#9A9286]">
+                    Upload your clean MP3 or mastered stereo WAV directly into your Google Drive.
+                  </p>
+                </div>
+                {!pendingDriveSave && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={!track.audioBlob || isSavingToDrive}
+                      onClick={() => setPendingDriveSave("mp3")}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#F3EFE8]/[0.12] bg-[#23211E] px-3 text-xs font-medium text-[#F3EFE8] hover:border-[#F3EFE8]/30 disabled:opacity-45 whitespace-nowrap cursor-pointer"
+                    >
+                      <FolderUp className="h-3.5 w-3.5 text-[#E59A3C]" aria-hidden="true" />
+                      <span>Drive MP3</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!track.audioBlob || isSavingToDrive || isExportingWav}
+                      onClick={() => setPendingDriveSave("wav")}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md border border-[#E59A3C]/45 bg-[#E59A3C]/12 px-3 text-xs font-semibold text-[#F0AE52] hover:bg-[#E59A3C]/20 disabled:opacity-45 whitespace-nowrap cursor-pointer"
+                    >
+                      <FolderUp className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Drive WAV</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {pendingDriveSave && (
+                <div className="rounded-md border border-[#E59A3C]/45 bg-[#1A1917] p-3 space-y-2.5">
+                  <p className="text-xs text-[#F3EFE8]">
+                    Confirm upload: create{" "}
+                    <span className="font-mono text-[#F0AE52]">
+                      {sanitizeFilename(track.title)}
+                      {pendingDriveSave === "wav" ? "-mastered-loop.wav" : "-master.mp3"}
+                    </span>{" "}
+                    in your Google Drive?
+                  </p>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      disabled={isSavingToDrive}
+                      onClick={() => setPendingDriveSave(null)}
+                      className="h-8 rounded-md border border-[#F3EFE8]/[0.12] bg-[#23211E] px-3 text-xs font-medium text-[#9A9286] hover:text-[#F3EFE8] disabled:opacity-50 cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isSavingToDrive}
+                      onClick={async () => {
+                        const fmt = pendingDriveSave;
+                        await onSaveToGoogleDrive(track, fmt);
+                        setPendingDriveSave(null);
+                      }}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-md bg-[#E59A3C] px-3 text-xs font-semibold text-[#121110] hover:bg-[#F0AE52] disabled:opacity-60 cursor-pointer"
+                    >
+                      {isSavingToDrive && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                      <span>{isSavingToDrive ? "Uploading..." : "Confirm Upload"}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         )}
