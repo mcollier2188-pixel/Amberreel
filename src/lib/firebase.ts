@@ -1,0 +1,417 @@
+import { initializeApp } from "firebase/app";
+import { GoogleAuthProvider, getAuth, signInWithPopup, signOut } from "firebase/auth";
+import type { User } from "firebase/auth";
+import {
+  Timestamp,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocFromServer,
+  getFirestore,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from "firebase/firestore";
+import firebaseConfig from "../../firebase-applet-config.json";
+import { DEFAULT_MASTERING_FX } from "../data/studioPresets";
+import type { PomodoroDurations, StudioTrack, StudyPlaylist } from "../types/studio";
+
+const app = initializeApp(firebaseConfig);
+export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const auth = getAuth(app);
+
+const googleProvider = new GoogleAuthProvider();
+
+export enum OperationType {
+  CREATE = "create",
+  UPDATE = "update",
+  DELETE = "delete",
+  LIST = "list",
+  GET = "get",
+  WRITE = "write",
+}
+
+export interface FirestoreErrorInfo {
+  error: string;
+  operationType: OperationType;
+  path: string | null;
+  authInfo: {
+    userId?: string | null;
+    email?: string | null;
+    emailVerified?: boolean | null;
+    isAnonymous?: boolean | null;
+    tenantId?: string | null;
+    providerInfo?: {
+      providerId?: string | null;
+      email?: string | null;
+    }[];
+  };
+}
+
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+): never {
+  const errInfo: FirestoreErrorInfo = {
+    error: error instanceof Error ? error.message : String(error),
+    authInfo: {
+      userId: auth.currentUser?.uid,
+      email: auth.currentUser?.email,
+      emailVerified: auth.currentUser?.emailVerified,
+      isAnonymous: auth.currentUser?.isAnonymous,
+      tenantId: auth.currentUser?.tenantId,
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
+    },
+    operationType,
+    path,
+  };
+  console.error("Firestore Error: ", JSON.stringify(errInfo));
+  throw new Error(JSON.stringify(errInfo));
+}
+
+// Startup connectivity test (per Firebase integration guidelines)
+async function testConnection(): Promise<void> {
+  try {
+    await getDocFromServer(doc(db, "test", "connection"));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("the client is offline")) {
+      console.error("Please check your Firebase configuration.");
+    }
+  }
+}
+void testConnection();
+
+export async function signInWithGoogle(): Promise<User> {
+  const result = await signInWithPopup(auth, googleProvider);
+  return result.user;
+}
+
+export async function signOutAccount(): Promise<void> {
+  await signOut(auth);
+}
+
+function clampString(val: string | undefined, max: number, fallback = ""): string {
+  const clean = (val ?? fallback).trim();
+  return clean.length > max ? clean.slice(0, max) : clean;
+}
+
+function clampNum(val: number | undefined, min: number, max: number, fallback: number): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, num));
+}
+
+function sanitizeId(id: string): string {
+  const cleaned = id.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 128);
+  return cleaned || `id_${Date.now()}`;
+}
+
+export async function ensureCloudUserProfile(
+  user: User,
+  durations: PomodoroDurations,
+  completedSessions: number
+): Promise<{ durations: PomodoroDurations; completedSessions: number }> {
+  const path = `users/${user.uid}`;
+  const ref = doc(db, "users", user.uid);
+  try {
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      const data = snap.data();
+      return {
+        durations: {
+          focus: clampNum(data.pomodoroFocusMin, 1, 90, durations.focus),
+          shortBreak: clampNum(data.pomodoroShortMin, 1, 60, durations.shortBreak),
+          longBreak: clampNum(data.pomodoroLongMin, 1, 90, durations.longBreak),
+        },
+        completedSessions: Math.max(
+          completedSessions,
+          Math.round(clampNum(data.completedFocusSessions, 0, 100000, 0))
+        ),
+      };
+    }
+
+    await setDoc(ref, {
+      ownerId: user.uid,
+      displayName: clampString(user.displayName || "AmberReel Creator", 80, "AmberReel Creator"),
+      completedFocusSessions: Math.round(clampNum(completedSessions, 0, 100000, 0)),
+      pomodoroFocusMin: Math.round(clampNum(durations.focus, 1, 90, 25)),
+      pomodoroShortMin: Math.round(clampNum(durations.shortBreak, 1, 60, 5)),
+      pomodoroLongMin: Math.round(clampNum(durations.longBreak, 1, 90, 15)),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return { durations, completedSessions };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function syncCloudProfileStats(
+  uid: string,
+  displayName: string,
+  durations: PomodoroDurations,
+  completedSessions: number
+): Promise<void> {
+  const path = `users/${uid}`;
+  try {
+    await updateDoc(doc(db, "users", uid), {
+      displayName: clampString(displayName || "AmberReel Creator", 80, "AmberReel Creator"),
+      completedFocusSessions: Math.round(clampNum(completedSessions, 0, 100000, 0)),
+      pomodoroFocusMin: Math.round(clampNum(durations.focus, 1, 90, 25)),
+      pomodoroShortMin: Math.round(clampNum(durations.shortBreak, 1, 60, 5)),
+      pomodoroLongMin: Math.round(clampNum(durations.longBreak, 1, 90, 15)),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function syncTrackToCloud(uid: string, track: StudioTrack): Promise<void> {
+  const safeTrackId = sanitizeId(track.id);
+  const path = `users/${uid}/tracks/${safeTrackId}`;
+  const ref = doc(db, "users", uid, "tracks", safeTrackId);
+  const fx = track.masteringFx ?? DEFAULT_MASTERING_FX;
+  const foley = track.savedFoley ?? {
+    rain: 20,
+    vinyl: 30,
+    cafe: 0,
+    fireplace: 0,
+    nightWind: 0,
+    softKeys: 0,
+  };
+
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        title: clampString(track.title, 120, "Untitled Tape"),
+        isFavorite: Boolean(track.isFavorite),
+        durationSeconds: clampNum(track.durationSeconds, 0, 1800, 30),
+        trimStartSec: clampNum(track.trimStartSec, 0, 1800, 0),
+        trimEndSec: clampNum(track.trimEndSec, 0, 1800, track.durationSeconds || 30),
+        loopCrossfadeSec: clampNum(track.loopCrossfadeSec, 0, 4, 0.35),
+        eqLowDb: clampNum(fx.eqLowDb, -12, 12, 0),
+        eqMidDb: clampNum(fx.eqMidDb, -12, 12, 0),
+        eqHighDb: clampNum(fx.eqHighDb, -12, 12, 0),
+        tapeWarmth: clampNum(fx.tapeWarmth, 0, 100, 22),
+        reverbMix: clampNum(fx.reverbMix, 0, 100, 14),
+        rainLevel: clampNum(foley.rain, 0, 100, 0),
+        vinylLevel: clampNum(foley.vinyl, 0, 100, 0),
+        cafeLevel: clampNum(foley.cafe, 0, 100, 0),
+        fireplaceLevel: clampNum(foley.fireplace, 0, 100, 0),
+        nightWindLevel: clampNum(foley.nightWind, 0, 100, 0),
+        softKeysLevel: clampNum(foley.softKeys, 0, 100, 0),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        title: clampString(track.title, 120, "Untitled Tape"),
+        lengthMode: track.lengthMode === "pro" ? "pro" : "clip",
+        durationSeconds: clampNum(track.durationSeconds, 0, 1800, 30),
+        bpm: Math.round(clampNum(track.bpm, 40, 200, 76)),
+        moodId: clampString(track.moodId, 48, "midnight-study"),
+        moodLabel: clampString(track.moodLabel, 64, "Midnight Study"),
+        instruments: (track.instruments ?? []).slice(0, 12).map((s) => clampString(s, 48, "Rhodes EP")),
+        promptSummary: clampString(track.promptSummary, 1500, ""),
+        notesText: clampString(track.notesText, 1500, ""),
+        modelUsed: clampString(track.modelUsed, 64, "lyria-3-clip-preview"),
+        isFavorite: Boolean(track.isFavorite),
+        takeGroupId: clampString(track.takeGroupId || "", 128, ""),
+        takeLabel: clampString(track.takeLabel || "", 16, ""),
+        licenseId: clampString(track.licenseId, 48, `AR-${new Date().getFullYear()}-000001`),
+        trimStartSec: clampNum(track.trimStartSec, 0, 1800, 0),
+        trimEndSec: clampNum(track.trimEndSec, 0, 1800, track.durationSeconds || 30),
+        loopCrossfadeSec: clampNum(track.loopCrossfadeSec, 0, 4, 0.35),
+        eqLowDb: clampNum(fx.eqLowDb, -12, 12, 0),
+        eqMidDb: clampNum(fx.eqMidDb, -12, 12, 0),
+        eqHighDb: clampNum(fx.eqHighDb, -12, 12, 0),
+        tapeWarmth: clampNum(fx.tapeWarmth, 0, 100, 22),
+        reverbMix: clampNum(fx.reverbMix, 0, 100, 14),
+        rainLevel: clampNum(foley.rain, 0, 100, 0),
+        vinylLevel: clampNum(foley.vinyl, 0, 100, 0),
+        cafeLevel: clampNum(foley.cafe, 0, 100, 0),
+        fireplaceLevel: clampNum(foley.fireplace, 0, 100, 0),
+        nightWindLevel: clampNum(foley.nightWind, 0, 100, 0),
+        softKeysLevel: clampNum(foley.softKeys, 0, 100, 0),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deleteTrackFromCloud(uid: string, trackId: string): Promise<void> {
+  const safeTrackId = sanitizeId(trackId);
+  const path = `users/${uid}/tracks/${safeTrackId}`;
+  try {
+    await deleteDoc(doc(db, "users", uid, "tracks", safeTrackId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function syncPlaylistToCloud(uid: string, playlist: StudyPlaylist): Promise<void> {
+  const safeId = sanitizeId(playlist.id);
+  const path = `users/${uid}/playlists/${safeId}`;
+  const ref = doc(db, "users", uid, "playlists", safeId);
+
+  try {
+    const existing = await getDoc(ref);
+    if (existing.exists()) {
+      await updateDoc(ref, {
+        name: clampString(playlist.name, 80, "Study Radio"),
+        trackIds: (playlist.trackIds ?? []).slice(0, 50).map((id) => sanitizeId(id)),
+        crossfadeSec: clampNum(playlist.crossfadeSec, 0, 12, 4),
+        shuffle: Boolean(playlist.shuffle),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ownerId: uid,
+        name: clampString(playlist.name, 80, "Study Radio"),
+        trackIds: (playlist.trackIds ?? []).slice(0, 50).map((id) => sanitizeId(id)),
+        crossfadeSec: clampNum(playlist.crossfadeSec, 0, 12, 4),
+        shuffle: Boolean(playlist.shuffle),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function deletePlaylistFromCloud(uid: string, playlistId: string): Promise<void> {
+  const safeId = sanitizeId(playlistId);
+  const path = `users/${uid}/playlists/${safeId}`;
+  try {
+    await deleteDoc(doc(db, "users", uid, "playlists", safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export function subscribeToCloudTracks(
+  uid: string,
+  onTracks: (cloudTracks: StudioTrack[]) => void,
+  onError: (err: Error) => void
+): () => void {
+  const path = `users/${uid}/tracks`;
+  const q = query(collection(db, "users", uid, "tracks"), where("ownerId", "==", uid), limit(50));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const items: StudioTrack[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        const createdMs = data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : Date.now();
+        const updatedMs = data.updatedAt instanceof Timestamp ? data.updatedAt.toMillis() : createdMs;
+        const duration = Number(data.durationSeconds) || 30;
+        return {
+          id: d.id,
+          title: String(data.title || "Cloud Tape"),
+          createdAt: createdMs,
+          updatedAt: updatedMs,
+          lengthMode: data.lengthMode === "pro" ? "pro" : "clip",
+          durationSeconds: duration,
+          bpm: Number(data.bpm) || 76,
+          moodId: String(data.moodId || "midnight-study"),
+          moodLabel: String(data.moodLabel || "Midnight Study"),
+          instruments: Array.isArray(data.instruments) ? data.instruments.map(String) : [],
+          promptSummary: String(data.promptSummary || ""),
+          notesText: String(data.notesText || ""),
+          modelUsed: String(data.modelUsed || "lyria-3-clip-preview"),
+          audioBlob: null,
+          mimeType: "audio/mpeg",
+          isFavorite: Boolean(data.isFavorite),
+          takeGroupId: data.takeGroupId ? String(data.takeGroupId) : undefined,
+          takeLabel: data.takeLabel ? String(data.takeLabel) : undefined,
+          licenseId: String(data.licenseId || `AR-${new Date().getFullYear()}-CLOUD`),
+          trimStartSec: Number(data.trimStartSec) || 0,
+          trimEndSec: Number(data.trimEndSec) > 0 ? Number(data.trimEndSec) : duration,
+          loopCrossfadeSec: Number(data.loopCrossfadeSec) || 0.35,
+          masteringFx: {
+            eqLowDb: Number(data.eqLowDb) || 0,
+            eqMidDb: Number(data.eqMidDb) || 0,
+            eqHighDb: Number(data.eqHighDb) || 0,
+            tapeWarmth: Number(data.tapeWarmth) || 0,
+            reverbMix: Number(data.reverbMix) || 0,
+            tapeFlutter: DEFAULT_MASTERING_FX.tapeFlutter,
+            busComp: DEFAULT_MASTERING_FX.busComp,
+            stereoWidth: DEFAULT_MASTERING_FX.stereoWidth,
+            reverbSpace: DEFAULT_MASTERING_FX.reverbSpace,
+            eqPreset: "custom",
+          },
+          savedFoley: {
+            rain: Number(data.rainLevel) || 0,
+            vinyl: Number(data.vinylLevel) || 0,
+            cafe: Number(data.cafeLevel) || 0,
+            fireplace: Number(data.fireplaceLevel) || 0,
+            nightWind: Number(data.nightWindLevel) || 0,
+            softKeys: Number(data.softKeysLevel) || 0,
+          },
+          syncedToCloud: true,
+        };
+      });
+      onTracks(items);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}
+
+export function subscribeToCloudPlaylists(
+  uid: string,
+  onPlaylists: (playlists: StudyPlaylist[]) => void,
+  onError: (err: Error) => void
+): () => void {
+  const path = `users/${uid}/playlists`;
+  const q = query(collection(db, "users", uid, "playlists"), where("ownerId", "==", uid), limit(30));
+
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const lists: StudyPlaylist[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        const createdMs = data.createdAt instanceof Timestamp ? data.createdAt.toMillis() : Date.now();
+        const updatedMs = data.updatedAt instanceof Timestamp ? data.updatedAt.toMillis() : createdMs;
+        return {
+          id: d.id,
+          name: String(data.name || "Study Radio"),
+          trackIds: Array.isArray(data.trackIds) ? data.trackIds.map(String) : [],
+          crossfadeSec: Number(data.crossfadeSec) || 4,
+          shuffle: Boolean(data.shuffle),
+          createdAt: createdMs,
+          updatedAt: updatedMs,
+        };
+      });
+      onPlaylists(lists);
+    },
+    (err) => {
+      try {
+        handleFirestoreError(err, OperationType.LIST, path);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
+}

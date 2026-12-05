@@ -1,0 +1,266 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Studio preferences and focus stats for a signed-in creator.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "completedFocusSessions": {
+          "type": "integer",
+          "description": "Cumulative completed Pomodoro focus sessions."
+        },
+        "pomodoroFocusMin": {
+          "type": "integer"
+        },
+        "pomodoroShortMin": {
+          "type": "integer"
+        },
+        "pomodoroLongMin": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "displayName",
+        "completedFocusSessions",
+        "pomodoroFocusMin",
+        "pomodoroShortMin",
+        "pomodoroLongMin",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "TrackRecord": {
+      "title": "TrackRecord",
+      "description": "Cloud-synced track metadata, musical recipe, mastering EQ/reverb settings, loop trim points, and license ID.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "lengthMode": {
+          "type": "string",
+          "enum": ["clip", "pro"]
+        },
+        "durationSeconds": {
+          "type": "number"
+        },
+        "bpm": {
+          "type": "integer"
+        },
+        "moodId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "moodLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "instruments": {
+          "type": "array",
+          "description": "Up to 12 selected instrument labels."
+        },
+        "promptSummary": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "notesText": {
+          "type": "string",
+          "maxLength": 1500
+        },
+        "modelUsed": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "isFavorite": {
+          "type": "boolean"
+        },
+        "takeGroupId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "takeLabel": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "licenseId": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 48
+        },
+        "trimStartSec": {
+          "type": "number"
+        },
+        "trimEndSec": {
+          "type": "number"
+        },
+        "loopCrossfadeSec": {
+          "type": "number"
+        },
+        "eqLowDb": {
+          "type": "number"
+        },
+        "eqMidDb": {
+          "type": "number"
+        },
+        "eqHighDb": {
+          "type": "number"
+        },
+        "tapeWarmth": {
+          "type": "number"
+        },
+        "reverbMix": {
+          "type": "number"
+        },
+        "rainLevel": {
+          "type": "number"
+        },
+        "vinylLevel": {
+          "type": "number"
+        },
+        "cafeLevel": {
+          "type": "number"
+        },
+        "fireplaceLevel": {
+          "type": "number"
+        },
+        "nightWindLevel": {
+          "type": "number"
+        },
+        "softKeysLevel": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "lengthMode",
+        "durationSeconds",
+        "bpm",
+        "moodId",
+        "moodLabel",
+        "instruments",
+        "promptSummary",
+        "notesText",
+        "modelUsed",
+        "isFavorite",
+        "takeGroupId",
+        "takeLabel",
+        "licenseId",
+        "trimStartSec",
+        "trimEndSec",
+        "loopCrossfadeSec",
+        "eqLowDb",
+        "eqMidDb",
+        "eqHighDb",
+        "tapeWarmth",
+        "reverbMix",
+        "rainLevel",
+        "vinylLevel",
+        "cafeLevel",
+        "fireplaceLevel",
+        "nightWindLevel",
+        "softKeysLevel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StudyPlaylist": {
+      "title": "StudyPlaylist",
+      "description": "Ordered Study Radio playlist with crossfade duration and shuffle preference.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "trackIds": {
+          "type": "array",
+          "description": "Up to 50 ordered track document IDs."
+        },
+        "crossfadeSec": {
+          "type": "number"
+        },
+        "shuffle": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "trackIds",
+        "crossfadeSec",
+        "shuffle",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-scoped studio profile and Pomodoro focus preferences."
+    },
+    "/users/{userId}/tracks/{trackId}": {
+      "schema": { "$ref": "#/entities/TrackRecord" },
+      "description": "Owner-scoped cloud-synced soundtrack recipes, mastering settings, and trim metadata."
+    },
+    "/users/{userId}/playlists/{playlistId}": {
+      "schema": { "$ref": "#/entities/StudyPlaylist" },
+      "description": "Owner-scoped continuous Study Radio playlists."
+    }
+  }
+}

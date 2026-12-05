@@ -1,0 +1,369 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: default-deny all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable Hardened Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // Validation Blueprints (Anti-Update-Gap)
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'displayName',
+        'completedFocusSessions',
+        'pomodoroFocusMin',
+        'pomodoroShortMin',
+        'pomodoroLongMin',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'displayName',
+        'completedFocusSessions',
+        'pomodoroFocusMin',
+        'pomodoroShortMin',
+        'pomodoroLongMin',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == request.auth.uid
+      && data.ownerId == userId
+      && data.displayName is string
+      && data.displayName.size() >= 1
+      && data.displayName.size() <= 80
+      && data.completedFocusSessions is int
+      && data.completedFocusSessions >= 0
+      && data.completedFocusSessions <= 100000
+      && data.pomodoroFocusMin is int
+      && data.pomodoroFocusMin >= 1
+      && data.pomodoroFocusMin <= 90
+      && data.pomodoroShortMin is int
+      && data.pomodoroShortMin >= 1
+      && data.pomodoroShortMin <= 60
+      && data.pomodoroLongMin is int
+      && data.pomodoroLongMin >= 1
+      && data.pomodoroLongMin <= 90
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidTrackRecord(data, userId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'title',
+        'lengthMode',
+        'durationSeconds',
+        'bpm',
+        'moodId',
+        'moodLabel',
+        'instruments',
+        'promptSummary',
+        'notesText',
+        'modelUsed',
+        'isFavorite',
+        'takeGroupId',
+        'takeLabel',
+        'licenseId',
+        'trimStartSec',
+        'trimEndSec',
+        'loopCrossfadeSec',
+        'eqLowDb',
+        'eqMidDb',
+        'eqHighDb',
+        'tapeWarmth',
+        'reverbMix',
+        'rainLevel',
+        'vinylLevel',
+        'cafeLevel',
+        'fireplaceLevel',
+        'nightWindLevel',
+        'softKeysLevel',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'title',
+        'lengthMode',
+        'durationSeconds',
+        'bpm',
+        'moodId',
+        'moodLabel',
+        'instruments',
+        'promptSummary',
+        'notesText',
+        'modelUsed',
+        'isFavorite',
+        'takeGroupId',
+        'takeLabel',
+        'licenseId',
+        'trimStartSec',
+        'trimEndSec',
+        'loopCrossfadeSec',
+        'eqLowDb',
+        'eqMidDb',
+        'eqHighDb',
+        'tapeWarmth',
+        'reverbMix',
+        'rainLevel',
+        'vinylLevel',
+        'cafeLevel',
+        'fireplaceLevel',
+        'nightWindLevel',
+        'softKeysLevel',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == request.auth.uid
+      && data.ownerId == userId
+      && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+      && data.lengthMode in ['clip', 'pro']
+      && data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 1800
+      && data.bpm is int && data.bpm >= 40 && data.bpm <= 200
+      && data.moodId is string && data.moodId.size() >= 1 && data.moodId.size() <= 48
+      && data.moodLabel is string && data.moodLabel.size() >= 1 && data.moodLabel.size() <= 64
+      && data.instruments is list && data.instruments.size() <= 12
+      && (data.instruments.size() == 0 || data.instruments[0] is string)
+      && data.promptSummary is string && data.promptSummary.size() <= 1500
+      && data.notesText is string && data.notesText.size() <= 1500
+      && data.modelUsed is string && data.modelUsed.size() >= 1 && data.modelUsed.size() <= 64
+      && data.isFavorite is bool
+      && data.takeGroupId is string && data.takeGroupId.size() <= 128
+      && data.takeLabel is string && data.takeLabel.size() <= 16
+      && data.licenseId is string && data.licenseId.size() >= 4 && data.licenseId.size() <= 48
+      && data.trimStartSec is number && data.trimStartSec >= 0 && data.trimStartSec <= 1800
+      && data.trimEndSec is number && data.trimEndSec >= 0 && data.trimEndSec <= 1800
+      && data.loopCrossfadeSec is number && data.loopCrossfadeSec >= 0 && data.loopCrossfadeSec <= 4
+      && data.eqLowDb is number && data.eqLowDb >= -12 && data.eqLowDb <= 12
+      && data.eqMidDb is number && data.eqMidDb >= -12 && data.eqMidDb <= 12
+      && data.eqHighDb is number && data.eqHighDb >= -12 && data.eqHighDb <= 12
+      && data.tapeWarmth is number && data.tapeWarmth >= 0 && data.tapeWarmth <= 100
+      && data.reverbMix is number && data.reverbMix >= 0 && data.reverbMix <= 100
+      && data.rainLevel is number && data.rainLevel >= 0 && data.rainLevel <= 100
+      && data.vinylLevel is number && data.vinylLevel >= 0 && data.vinylLevel <= 100
+      && data.cafeLevel is number && data.cafeLevel >= 0 && data.cafeLevel <= 100
+      && data.fireplaceLevel is number && data.fireplaceLevel >= 0 && data.fireplaceLevel <= 100
+      && data.nightWindLevel is number && data.nightWindLevel >= 0 && data.nightWindLevel <= 100
+      && data.softKeysLevel is number && data.softKeysLevel >= 0 && data.softKeysLevel <= 100
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidStudyPlaylist(data, userId) {
+      return data.keys().hasAll([
+        'ownerId',
+        'name',
+        'trackIds',
+        'crossfadeSec',
+        'shuffle',
+        'createdAt',
+        'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId',
+        'name',
+        'trackIds',
+        'crossfadeSec',
+        'shuffle',
+        'createdAt',
+        'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == request.auth.uid
+      && data.ownerId == userId
+      && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+      && data.trackIds is list && data.trackIds.size() <= 50
+      && (data.trackIds.size() == 0 || data.trackIds[0] is string)
+      && data.crossfadeSec is number && data.crossfadeSec >= 0 && data.crossfadeSec <= 12
+      && data.shuffle is bool
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    // Collection 1: User Studio Profiles
+    match /users/{userId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'completedFocusSessions',
+            'pomodoroFocusMin',
+            'pomodoroShortMin',
+            'pomodoroLongMin',
+            'updatedAt'
+          ])
+        );
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+
+      // Collection 2: Owner-Scoped Track Records (Master Gate Enforced)
+      match /tracks/{trackId} {
+        allow get: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(trackId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isVerifiedOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(trackId)
+          && isValidTrackRecord(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(trackId)
+          && isValidTrackRecord(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().licenseId == existing().licenseId
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && (
+            // Action: Rename or favorite track
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'isFavorite', 'updatedAt'])
+            ||
+            // Action: Save mastering EQ, reverb, foley, or loop trim state
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'trimStartSec',
+              'trimEndSec',
+              'loopCrossfadeSec',
+              'eqLowDb',
+              'eqMidDb',
+              'eqHighDb',
+              'tapeWarmth',
+              'reverbMix',
+              'rainLevel',
+              'vinylLevel',
+              'cafeLevel',
+              'fireplaceLevel',
+              'nightWindLevel',
+              'softKeysLevel',
+              'updatedAt'
+            ])
+            ||
+            // Action: Full studio settings & metadata sync
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title',
+              'isFavorite',
+              'durationSeconds',
+              'trimStartSec',
+              'trimEndSec',
+              'loopCrossfadeSec',
+              'eqLowDb',
+              'eqMidDb',
+              'eqHighDb',
+              'tapeWarmth',
+              'reverbMix',
+              'rainLevel',
+              'vinylLevel',
+              'cafeLevel',
+              'fireplaceLevel',
+              'nightWindLevel',
+              'softKeysLevel',
+              'updatedAt'
+            ])
+          );
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(trackId)
+          && existing().ownerId == request.auth.uid;
+      }
+
+      // Collection 3: Owner-Scoped Study Radio Playlists (Master Gate Enforced)
+      match /playlists/{playlistId} {
+        allow get: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(playlistId)
+          && existing().ownerId == request.auth.uid;
+
+        allow list: if isVerifiedOwner(userId)
+          && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(playlistId)
+          && isValidStudyPlaylist(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(playlistId)
+          && isValidStudyPlaylist(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'trackIds',
+              'crossfadeSec',
+              'shuffle',
+              'updatedAt'
+            ])
+          );
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(playlistId)
+          && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

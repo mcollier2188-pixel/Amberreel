@@ -1,0 +1,107 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Bricolage Grotesque", system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-background: #121110;
+  --color-canvas-inset: #0C0B0A;
+  --color-surface: #1A1917;
+  --color-surface-elevated: #23211E;
+  --color-foreground: #F3EFE8;
+  --color-muted: #9A9286;
+  --color-amber-accent: #E59A3C;
+  --color-amber-hover: #F0AE52;
+}
+
+@layer base {
+  html {
+    background-color: #121110;
+    color: #F3EFE8;
+    font-family: var(--font-sans);
+    color-scheme: dark;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+    text-wrap: balance;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Tactile analog hardware range slider */
+input[type="range"].studio-fader {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type="range"].studio-fader:focus-visible {
+  outline: 2px solid #E59A3C;
+  outline-offset: 4px;
+  border-radius: 4px;
+}
+
+input[type="range"].studio-fader::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 3px;
+  background: #0C0B0A;
+  border: 1px solid rgba(243, 239, 232, 0.1);
+}
+
+input[type="range"].studio-fader::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 22px;
+  border-radius: 3px;
+  background: linear-gradient(180deg, #F0AE52 0%, #D98A2B 100%);
+  border: 1px solid rgba(255, 245, 230, 0.45);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
+  margin-top: -9px;
+  transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].studio-fader::-webkit-slider-thumb:hover {
+  transform: scale(1.06);
+}
+
+input[type="range"].studio-fader::-moz-range-track {
+  height: 6px;
+  border-radius: 3px;
+  background: #0C0B0A;
+  border: 1px solid rgba(243, 239, 232, 0.1);
+}
+
+input[type="range"].studio-fader::-moz-range-thumb {
+  width: 14px;
+  height: 22px;
+  border-radius: 3px;
+  background: linear-gradient(180deg, #F0AE52 0%, #D98A2B 100%);
+  border: 1px solid rgba(255, 245, 230, 0.45);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
+}
+
+@keyframes reel-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-reel {
+  animation: reel-spin 6s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-reel {
+    animation: none;
+  }
+}
